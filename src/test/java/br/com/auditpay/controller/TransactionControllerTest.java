@@ -7,6 +7,7 @@ import br.com.auditpay.dto.TransactionRequestDTO;
 import br.com.auditpay.dto.TransactionResponseDTO;
 import br.com.auditpay.exception.IdempotencyKeyConflictException;
 import br.com.auditpay.exception.InvalidIdempotencyKeyException;
+import br.com.auditpay.exception.TransactionAlreadyResolvedException;
 import br.com.auditpay.exception.TransactionNotFoundException;
 import br.com.auditpay.service.ProcessingResult;
 import br.com.auditpay.service.TransactionService;
@@ -282,6 +283,52 @@ class TransactionControllerTest {
         mockMvc.perform(get(URL + "/nao-e-uuid"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.type").value("urn:auditpay:problem:malformed-request"));
+
+        verifyNoInteractions(service);
+    }
+
+    // ===== Revisão manual =====
+
+    @Test
+    @DisplayName("POST /{id}/review: 200 com a transação decidida pelo analista")
+    void reviewsTransaction() throws Exception {
+        UUID id = UUID.randomUUID();
+        when(service.review(id, TransactionStatus.APPROVED)).thenReturn(response(TransactionStatus.APPROVED));
+
+        mockMvc.perform(post(URL + "/" + id + "/review").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"APPROVED\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("APPROVED"));
+    }
+
+    @Test
+    @DisplayName("POST /{id}/review: 409 quando a transação já foi decidida")
+    void reviewOfResolvedTransactionIs409() throws Exception {
+        UUID id = UUID.randomUUID();
+        when(service.review(id, TransactionStatus.REJECTED))
+                .thenThrow(new TransactionAlreadyResolvedException(id, TransactionStatus.APPROVED));
+
+        mockMvc.perform(post(URL + "/" + id + "/review").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"REJECTED\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:transaction-already-resolved"));
+    }
+
+    @Test
+    @DisplayName("POST /{id}/review: 400 sem decisão ou com decisão que não seja final")
+    void reviewRequiresFinalDecision() throws Exception {
+        String url = URL + "/" + UUID.randomUUID() + "/review";
+
+        mockMvc.perform(post(url).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:validation-error"))
+                .andExpect(jsonPath("$.errors[0].field").value("decision"));
+
+        mockMvc.perform(post(url).contentType(MediaType.APPLICATION_JSON).content("{\"decision\":\"UNDER_ANALYSIS\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:malformed-request"))
+                .andExpect(jsonPath("$.detail", containsString("APPROVED, REJECTED")));
 
         verifyNoInteractions(service);
     }

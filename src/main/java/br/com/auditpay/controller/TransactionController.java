@@ -1,5 +1,6 @@
 package br.com.auditpay.controller;
 
+import br.com.auditpay.dto.ReviewRequestDTO;
 import br.com.auditpay.dto.TransactionRequestDTO;
 import br.com.auditpay.dto.TransactionResponseDTO;
 import br.com.auditpay.service.ProcessingResult;
@@ -119,6 +120,34 @@ public class TransactionController {
             response.header(IDEMPOTENT_REPLAYED_HEADER, "true");
         }
         return response.body(result.transaction());
+    }
+
+    /**
+     * Revisão manual: um analista aprova ou rejeita uma transação em análise.
+     * {@code 409} se ela já foi decidida ou se outra decisão foi gravada ao mesmo tempo.
+     */
+    @Operation(summary = "Revisão manual de uma transação em análise",
+            description = """
+                    Um analista decide uma transação em `UNDER_ANALYSIS`: `APPROVED` ou `REJECTED`. A decisão entra \
+                    na trilha de auditoria como `MANUAL_REVIEW`; a nota da IA, se houver, é preservada.
+
+                    Transação já decidida (pelas regras, pela IA ou por outro analista) → **409** \
+                    `transaction-already-resolved`. Decisão gravada ao mesmo tempo por outra parte → **409** \
+                    `concurrent-update`.""")
+    @ApiResponse(responseCode = "200", description = "Transação decidida",
+            content = @Content(schema = @Schema(implementation = TransactionResponseDTO.class)))
+    @ApiResponse(responseCode = "400", description = "Decisão ausente ou inválida",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "404", description = "Transação inexistente",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "409", description = "Transação já decidida ou conflito de concorrência",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @PostMapping("/{id}/review")
+    public TransactionResponseDTO review(
+            @Parameter(description = "Id da transação em análise", example = "492bc5a8-4991-49a7-8008-7d5090ad1805")
+            @PathVariable UUID id,
+            @Valid @RequestBody ReviewRequestDTO request) {
+        return service.review(id, request.decision().toStatus());
     }
 
     /** Consulta o estado atual de uma transação. {@code 404} se não existir. */

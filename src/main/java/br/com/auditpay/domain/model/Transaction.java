@@ -134,6 +134,25 @@ public class Transaction {
         this.status = newStatus;
     }
 
+    /**
+     * Decisão de um analista humano. Só uma transação {@code UNDER_ANALYSIS} pode ser resolvida, e só para
+     * {@code APPROVED} ou {@code REJECTED}; a nota da IA, se houver, é preservada como histórico.
+     * A gravação é protegida pelo {@code @Version}, como a decisão da IA.
+     *
+     * @throws IllegalStateException    se a transação não estiver em análise
+     * @throws IllegalArgumentException se a decisão não for APPROVED nem REJECTED
+     */
+    public void resolveManually(TransactionStatus decision) {
+        Objects.requireNonNull(decision, "decision must not be null");
+        if (status != TransactionStatus.UNDER_ANALYSIS) {
+            throw new IllegalStateException("Only a transaction under analysis can be reviewed");
+        }
+        if (decision == TransactionStatus.UNDER_ANALYSIS) {
+            throw new IllegalArgumentException("A manual review must approve or reject the transaction");
+        }
+        this.status = decision;
+    }
+
     /** Garante escala 2 (5000 e 5000.00 viram o mesmo valor) e recusa casas decimais excedentes. */
     private static BigDecimal normalize(BigDecimal amount) {
         try {

@@ -13,8 +13,10 @@ import br.com.auditpay.domain.port.RiskAssessmentRequest;
 import br.com.auditpay.domain.rules.AiDecisionPolicy;
 import br.com.auditpay.domain.rules.HardRuleEngine;
 import br.com.auditpay.dto.TransactionRequestDTO;
+import br.com.auditpay.dto.TransactionResponseDTO;
 import br.com.auditpay.exception.IdempotencyKeyConflictException;
 import br.com.auditpay.exception.InvalidIdempotencyKeyException;
+import br.com.auditpay.exception.TransactionAlreadyResolvedException;
 import br.com.auditpay.exception.TransactionNotFoundException;
 import br.com.auditpay.repository.IdempotencyRecordRepository;
 import br.com.auditpay.repository.RiskAssessmentAuditRepository;
@@ -95,9 +97,10 @@ class TransactionServiceTest {
         // Simula o JPA: atribui o id ao persistir e devolve a mesma instância nas leituras
         when(transactions.saveAndFlush(any(Transaction.class))).thenAnswer(invocation -> {
             Transaction transaction = invocation.getArgument(0);
-            UUID id = UUID.randomUUID();
-            ReflectionTestUtils.setField(transaction, "id", id);
-            store.put(id, transaction);
+            if (transaction.getId() == null) {
+                ReflectionTestUtils.setField(transaction, "id", UUID.randomUUID());
+            }
+            store.put(transaction.getId(), transaction);
             return transaction;
         });
         when(transactions.findById(any(UUID.class)))
@@ -361,6 +364,63 @@ class TransactionServiceTest {
 
             assertThat(result.replayed()).isTrue();
             assertThat(result.transaction().id()).isEqualTo(winnerId);
+        }
+    }
+
+    @Nested
+    @DisplayName("Revisão manual")
+    class ManualReview {
+
+        private UUID underAnalysis() {
+            return process("6000.00").transaction().id(); // IA indisponível: fica em análise
+        }
+
+        @Test
+        @DisplayName("analista aprova uma transação em análise: status final e auditoria MANUAL_REVIEW")
+        void approvesTransactionUnderAnalysis() {
+            UUID id = underAnalysis();
+
+            TransactionResponseDTO result = service.review(id, TransactionStatus.APPROVED);
+
+            assertThat(result.status()).isEqualTo(TransactionStatus.APPROVED);
+            assertThat(store.get(id).getStatus()).isEqualTo(TransactionStatus.APPROVED);
+            assertThat(savedAudits()).last().satisfies(audit -> {
+                assertThat(audit.getDecisionSource()).isEqualTo(DecisionSource.MANUAL_REVIEW);
+                assertThat(audit.getResultingStatus()).isEqualTo(TransactionStatus.APPROVED);
+                assertThat(audit.getReasons()).isEqualTo(RiskAssessmentAudit.REASON_ANALYST_DECISION);
+            });
+        }
+
+        @Test
+        @DisplayName("preserva a nota da IA como histórico")
+        void keepsAiScore() {
+            ai.willScore(55, RiskLevel.MEDIUM, RiskReason.HIGH_VELOCITY);
+            UUID id = underAnalysis();
+
+            TransactionResponseDTO result = service.review(id, TransactionStatus.REJECTED);
+
+            assertThat(result.status()).isEqualTo(TransactionStatus.REJECTED);
+            assertThat(result.riskScore()).isEqualTo(55.0);
+        }
+
+        @Test
+        @DisplayName("transação já decidida: 409 (TransactionAlreadyResolvedException), sem nova auditoria")
+        void rejectsAlreadyResolved() {
+            UUID id = process("100.00").transaction().id(); // APPROVED pelas regras
+
+            assertThatThrownBy(() -> service.review(id, TransactionStatus.REJECTED))
+                    .isInstanceOf(TransactionAlreadyResolvedException.class)
+                    .hasMessageContaining("APPROVED");
+            assertThat(store.get(id).getStatus()).isEqualTo(TransactionStatus.APPROVED);
+            assertThat(savedAudits()).extracting(RiskAssessmentAudit::getDecisionSource)
+                    .containsExactly(DecisionSource.HARD_RULES);
+        }
+
+        @Test
+        @DisplayName("transação inexistente: 404")
+        void rejectsUnknownTransaction() {
+            assertThatThrownBy(() -> service.review(UUID.randomUUID(), TransactionStatus.APPROVED))
+                    .isInstanceOf(TransactionNotFoundException.class);
         }
     }
 

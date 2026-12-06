@@ -268,6 +268,43 @@ class TransactionIntegrationTest {
     }
 
     @Test
+    @DisplayName("revisão manual: analista aprova a zona cinzenta; trilha completa; segunda revisão é 409")
+    void manualReviewFlow() throws Exception {
+        UUID id = idOf(create("6000.00")); // IA indisponível: fica em análise
+
+        mockMvc.perform(post(URL + "/" + id + "/review").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"APPROVED\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("APPROVED"));
+
+        mockMvc.perform(get(URL + "/" + id)).andExpect(jsonPath("$.status").value("APPROVED"));
+        Transaction saved = transactions.findById(id).orElseThrow();
+        assertThat(saved.getVersion()).isEqualTo(1L);
+        assertThat(auditTrail(id)).containsExactly(
+                DecisionSource.HARD_RULES, DecisionSource.AI_FALLBACK, DecisionSource.MANUAL_REVIEW);
+
+        mockMvc.perform(post(URL + "/" + id + "/review").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"REJECTED\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:transaction-already-resolved"));
+        assertThat(transactions.findById(id).orElseThrow().getStatus()).isEqualTo(TransactionStatus.APPROVED);
+    }
+
+    @Test
+    @DisplayName("revisão manual: transação decidida pelas regras não pode ser revista; id inexistente é 404")
+    void manualReviewGuards() throws Exception {
+        UUID approvedByRules = idOf(create("100.00"));
+
+        mockMvc.perform(post(URL + "/" + approvedByRules + "/review").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"REJECTED\"}"))
+                .andExpect(status().isConflict());
+
+        mockMvc.perform(post(URL + "/" + UUID.randomUUID() + "/review").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"APPROVED\"}"))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
     @DisplayName("400 não grava nada no banco")
     void invalidRequestIsNotPersisted() throws Exception {
         mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(body("-10", "PIX")))

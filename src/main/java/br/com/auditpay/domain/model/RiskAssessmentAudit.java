@@ -89,6 +89,15 @@ public class RiskAssessmentAudit {
         return new RiskAssessmentAudit(transactionId, DecisionSource.AI_FALLBACK, status, null, null, reasonCode, at);
     }
 
+    /** Código de motivo registrado para decisões de analistas. */
+    public static final String REASON_ANALYST_DECISION = "ANALYST_DECISION";
+
+    /** Decisão de um analista humano. */
+    public static RiskAssessmentAudit manualReview(UUID transactionId, TransactionStatus status, LocalDateTime at) {
+        return new RiskAssessmentAudit(transactionId, DecisionSource.MANUAL_REVIEW, status, null, null,
+                REASON_ANALYST_DECISION, at);
+    }
+
     public UUID getId() {
         return id;
     }

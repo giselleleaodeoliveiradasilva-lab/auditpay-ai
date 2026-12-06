@@ -16,6 +16,7 @@ import br.com.auditpay.dto.TransactionRequestDTO;
 import br.com.auditpay.dto.TransactionResponseDTO;
 import br.com.auditpay.exception.IdempotencyKeyConflictException;
 import br.com.auditpay.exception.InvalidIdempotencyKeyException;
+import br.com.auditpay.exception.TransactionAlreadyResolvedException;
 import br.com.auditpay.exception.TransactionNotFoundException;
 import br.com.auditpay.repository.IdempotencyRecordRepository;
 import br.com.auditpay.repository.RiskAssessmentAuditRepository;
@@ -137,6 +138,31 @@ public class TransactionService {
                 transactions.findById(id)
                         .map(TransactionResponseDTO::from)
                         .orElseThrow(() -> new TransactionNotFoundException(id))));
+    }
+
+    /**
+     * Decisão de um analista humano sobre uma transação em análise.
+     * <p>
+     * O {@code saveAndFlush} força a checagem do {@code @Version} aqui dentro: se a IA (ou outro analista)
+     * gravou uma decisão no meio do caminho, sobe {@code OptimisticLockingFailureException} (HTTP 409).
+     *
+     * @throws TransactionNotFoundException        se o id não existir
+     * @throws TransactionAlreadyResolvedException se a transação não estiver mais em análise
+     */
+    public TransactionResponseDTO review(UUID id, TransactionStatus decision) {
+        return Objects.requireNonNull(writeTx.execute(status -> {
+            Transaction transaction = transactions.findById(id)
+                    .orElseThrow(() -> new TransactionNotFoundException(id));
+            if (transaction.getStatus() != TransactionStatus.UNDER_ANALYSIS) {
+                throw new TransactionAlreadyResolvedException(id, transaction.getStatus());
+            }
+            transaction.resolveManually(decision);
+            Transaction saved = transactions.saveAndFlush(transaction);
+            audits.save(RiskAssessmentAudit.manualReview(id, decision, now()));
+
+            log.info("Transaction resolved by manual review: id={}, status={}", id, decision);
+            return TransactionResponseDTO.from(saved);
+        }));
     }
 
     // ===== Fase 1 =====

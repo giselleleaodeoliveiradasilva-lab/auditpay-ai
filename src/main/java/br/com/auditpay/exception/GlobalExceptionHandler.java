@@ -124,6 +124,13 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return handleExceptionInternal(ex, problem, new HttpHeaders(), HttpStatus.CONFLICT, request);
     }
 
+    @ExceptionHandler(TransactionAlreadyResolvedException.class)
+    public ResponseEntity<Object> handleAlreadyResolved(TransactionAlreadyResolvedException ex, WebRequest request) {
+        ProblemDetail problem = problem(HttpStatus.CONFLICT, ProblemTypes.TRANSACTION_ALREADY_RESOLVED,
+                "Transação já decidida", ex.getMessage());
+        return handleExceptionInternal(ex, problem, new HttpHeaders(), HttpStatus.CONFLICT, request);
+    }
+
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<Object> handleDataIntegrity(DataIntegrityViolationException ex, WebRequest request) {
         log.warn("Data integrity violation: {}", ex.getClass().getSimpleName());

@@ -26,6 +26,11 @@
       "type": "string"
     },
     {
+      "key": "underAnalysisId",
+      "value": "",
+      "type": "string"
+    },
+    {
       "key": "idempotencyKey",
       "value": "pedido-demo-0001",
       "type": "string"
@@ -176,7 +181,8 @@
                   "  pm.expect(json.status).to.eql('UNDER_ANALYSIS');",
                   "});",
                   "pm.test('sem riskScore (a IA não pontuou)', () => pm.expect(json).to.not.have.property('riskScore'));",
-                  "pm.collectionVariables.set('transactionId', json.id);"
+                  "pm.collectionVariables.set('transactionId', json.id);",
+                  "pm.collectionVariables.set('underAnalysisId', json.id);"
                 ]
               }
             }
@@ -580,6 +586,113 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "05 - Revisão manual",
+      "item": [
+        {
+          "name": "05.1 - Analista aprova a transação em análise",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('status APPROVED', () => pm.expect(pm.response.json().status).to.eql('APPROVED'));",
+                  "pm.test('é a transação em análise', () => {",
+                  "  pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get('underAnalysisId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"APPROVED\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions/{{underAnalysisId}}/review",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions",
+                "{{underAnalysisId}}",
+                "review"
+              ]
+            },
+            "description": "Um analista decide a transação da zona cinzenta criada em 01.2 (`{{underAnalysisId}}`): **200** com `APPROVED`. A decisão entra na trilha de auditoria como `MANUAL_REVIEW`."
+          }
+        },
+        {
+          "name": "05.2 - Segunda revisão da mesma transação (409)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 Conflict', () => pm.response.to.have.status(409));",
+                  "pm.test('Content-Type é application/problem+json (RFC 7807)', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});",
+                  "pm.test('type transaction-already-resolved', () => {",
+                  "  pm.expect(pm.response.json().type).to.eql('urn:auditpay:problem:transaction-already-resolved');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"REJECTED\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions/{{underAnalysisId}}/review",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions",
+                "{{underAnalysisId}}",
+                "review"
+              ]
+            },
+            "description": "A transação já foi decidida: **409** `transaction-already-resolved`. Decisões tomadas não são reescritas."
+          }
         }
       ]
     }

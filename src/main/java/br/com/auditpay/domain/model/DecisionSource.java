@@ -7,5 +7,7 @@ public enum DecisionSource {
     /** Motor de pontuação por IA. */
     AI,
     /** A IA falhou, expirou ou respondeu algo inválido: a transação segue para análise humana. */
-    AI_FALLBACK
+    AI_FALLBACK,
+    /** Decisão de um analista humano sobre uma transação em análise. */
+    MANUAL_REVIEW
 }

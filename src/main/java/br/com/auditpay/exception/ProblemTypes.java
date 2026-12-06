@@ -24,4 +24,5 @@ public final class ProblemTypes {
     public static final URI IDEMPOTENCY_KEY_REUSE = URI.create("urn:auditpay:problem:idempotency-key-reuse");
     public static final URI INVALID_IDEMPOTENCY_KEY = URI.create("urn:auditpay:problem:invalid-idempotency-key");
     public static final URI DATA_CONFLICT = URI.create("urn:auditpay:problem:data-conflict");
+    public static final URI TRANSACTION_ALREADY_RESOLVED = URI.create("urn:auditpay:problem:transaction-already-resolved");
 }
