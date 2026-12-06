@@ -5,13 +5,15 @@ import br.com.auditpay.domain.model.TransactionStatus;
 import br.com.auditpay.domain.model.TransactionType;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.UUID;
 
 /**
  * Representação pública de uma transação processada.
  * <p>
  * {@code riskScore} é omitido do JSON enquanto for nulo (antes da pontuação por IA).
+ * {@code createdAt} é um instante em UTC, serializado em ISO-8601 com {@code Z} (ex.: {@code 2026-12-06T19:44:44.821384Z}).
  */
 public record TransactionResponseDTO(
         UUID id,
@@ -21,7 +23,7 @@ public record TransactionResponseDTO(
         TransactionType transactionType,
         TransactionStatus status,
         Double riskScore,
-        LocalDateTime createdAt
+        Instant createdAt
 ) {
 
     public static TransactionResponseDTO from(Transaction transaction) {
@@ -33,7 +35,7 @@ public record TransactionResponseDTO(
                 transaction.getTransactionType(),
                 transaction.getStatus(),
                 transaction.getRiskScore(),
-                transaction.getCreatedAt()
+                transaction.getCreatedAt().toInstant(ZoneOffset.UTC)
         );
     }
 }

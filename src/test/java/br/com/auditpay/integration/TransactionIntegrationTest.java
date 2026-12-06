@@ -249,6 +249,25 @@ class TransactionIntegrationTest {
     }
 
     @Test
+    @DisplayName("createdAt: UTC com Z e idêntico na criação, na consulta e na repetição idempotente")
+    void createdAtIsStableUtcInstant() throws Exception {
+        String created = mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-data").content(body("100.00", "PIX")))
+                .andReturn().getResponse().getContentAsString();
+        String createdAt = JsonPath.read(created, "$.createdAt");
+        String id = JsonPath.read(created, "$.id");
+
+        String fetched = mockMvc.perform(get(URL + "/" + id)).andReturn().getResponse().getContentAsString();
+        String replayed = mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-data").content(body("100.00", "PIX")))
+                .andReturn().getResponse().getContentAsString();
+
+        assertThat(createdAt).endsWith("Z");
+        assertThat((String) JsonPath.read(fetched, "$.createdAt")).isEqualTo(createdAt);
+        assertThat((String) JsonPath.read(replayed, "$.createdAt")).isEqualTo(createdAt);
+    }
+
+    @Test
     @DisplayName("400 não grava nada no banco")
     void invalidRequestIsNotPersisted() throws Exception {
         mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(body("-10", "PIX")))

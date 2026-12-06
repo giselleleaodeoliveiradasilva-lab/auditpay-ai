@@ -35,6 +35,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
@@ -141,7 +142,7 @@ public class TransactionService {
     // ===== Fase 1 =====
 
     private Registration register(TransactionRequestDTO request, @Nullable String key, String fingerprint) {
-        LocalDateTime now = LocalDateTime.now(clock);
+        LocalDateTime now = now();
         PayerActivity activity = transactions.summarizeActivity(request.payerId(), now.minus(ACTIVITY_WINDOW));
         RiskDecision decision = hardRules.evaluate(request.amount(), activity);
 
@@ -199,7 +200,7 @@ public class TransactionService {
     private Transaction resolve(UUID transactionId, Optional<RiskAssessment> assessment) {
         Transaction transaction = transactions.findById(transactionId)
                 .orElseThrow(() -> new IllegalStateException("Transaction not found: " + transactionId));
-        LocalDateTime now = LocalDateTime.now(clock);
+        LocalDateTime now = now();
 
         if (transaction.getStatus() != TransactionStatus.UNDER_ANALYSIS) {
             log.info("Transaction {} already resolved as {}; discarding AI outcome", transactionId, transaction.getStatus());
@@ -218,6 +219,14 @@ public class TransactionService {
 
         log.info("Transaction resolved by AI: id={}, status={}, level={}", transactionId, finalStatus, result.level());
         return transaction;
+    }
+
+    /**
+     * Instante atual em UTC, truncado para microssegundos (a precisão do banco): o valor devolvido na criação
+     * é idêntico ao que será lido depois do banco.
+     */
+    private LocalDateTime now() {
+        return LocalDateTime.now(clock).truncatedTo(ChronoUnit.MICROS);
     }
 
     // ===== Idempotência =====

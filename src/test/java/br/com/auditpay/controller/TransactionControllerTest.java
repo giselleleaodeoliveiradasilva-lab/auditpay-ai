@@ -20,7 +20,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.UUID;
 
 import static org.hamcrest.Matchers.containsString;
@@ -59,7 +59,7 @@ class TransactionControllerTest {
     private static TransactionResponseDTO response(TransactionStatus status) {
         return new TransactionResponseDTO(UUID.randomUUID(), UUID.fromString(PAYER), UUID.fromString(PAYEE),
                 new BigDecimal("100.00"), TransactionType.PIX, status, null,
-                LocalDateTime.of(2026, 10, 20, 12, 0));
+                Instant.parse("2026-10-20T12:00:00Z"));
     }
 
     @Test
@@ -74,7 +74,9 @@ class TransactionControllerTest {
                 .andExpect(jsonPath("$.id").exists())
                 .andExpect(jsonPath("$.status").value("APPROVED"))
                 .andExpect(jsonPath("$.transactionType").value("PIX"))
-                .andExpect(jsonPath("$.riskScore").doesNotExist());
+                .andExpect(jsonPath("$.riskScore").doesNotExist())
+                // Instante em UTC, ISO-8601 com Z: o cliente não precisa adivinhar o fuso
+                .andExpect(jsonPath("$.createdAt").value("2026-10-20T12:00:00Z"));
     }
 
     @Test
@@ -252,7 +254,7 @@ class TransactionControllerTest {
     void findsById() throws Exception {
         TransactionResponseDTO found = new TransactionResponseDTO(UUID.randomUUID(), UUID.fromString(PAYER),
                 UUID.fromString(PAYEE), new BigDecimal("6000.00"), TransactionType.PIX,
-                TransactionStatus.APPROVED, 12.5, LocalDateTime.of(2026, 10, 20, 12, 0));
+                TransactionStatus.APPROVED, 12.5, Instant.parse("2026-10-20T12:00:00Z"));
         when(service.findById(found.id())).thenReturn(found);
 
         mockMvc.perform(get(URL + "/" + found.id()))
