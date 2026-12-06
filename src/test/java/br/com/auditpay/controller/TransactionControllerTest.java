@@ -1,0 +1,297 @@
+package br.com.auditpay.controller;
+
+import br.com.auditpay.domain.model.Transaction;
+import br.com.auditpay.domain.model.TransactionStatus;
+import br.com.auditpay.domain.model.TransactionType;
+import br.com.auditpay.dto.TransactionRequestDTO;
+import br.com.auditpay.dto.TransactionResponseDTO;
+import br.com.auditpay.exception.IdempotencyKeyConflictException;
+import br.com.auditpay.exception.InvalidIdempotencyKeyException;
+import br.com.auditpay.exception.TransactionNotFoundException;
+import br.com.auditpay.service.ProcessingResult;
+import br.com.auditpay.service.TransactionService;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.http.MediaType;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.UUID;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
+import static org.hamcrest.Matchers.not;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest(TransactionController.class)
+class TransactionControllerTest {
+
+    private static final String URL = "/api/v1/transactions";
+    private static final String PAYER = "11111111-1111-1111-1111-111111111111";
+    private static final String PAYEE = "22222222-2222-2222-2222-222222222222";
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockitoBean
+    private TransactionService service;
+
+    private static String body(String amount, String type, String payer, String payee) {
+        return """
+                {"payerId":"%s","payeeId":"%s","amount":%s,"transactionType":"%s"}"""
+                .formatted(payer, payee, amount, type);
+    }
+
+    private static TransactionResponseDTO response(TransactionStatus status) {
+        return new TransactionResponseDTO(UUID.randomUUID(), UUID.fromString(PAYER), UUID.fromString(PAYEE),
+                new BigDecimal("100.00"), TransactionType.PIX, status, null,
+                LocalDateTime.of(2026, 10, 20, 12, 0));
+    }
+
+    @Test
+    @DisplayName("201 Created com o resultado no corpo; riskScore nulo é omitido")
+    void createsTransaction() throws Exception {
+        when(service.processTransaction(any(TransactionRequestDTO.class), any()))
+                .thenReturn(ProcessingResult.created(response(TransactionStatus.APPROVED)));
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("100.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").exists())
+                .andExpect(jsonPath("$.status").value("APPROVED"))
+                .andExpect(jsonPath("$.transactionType").value("PIX"))
+                .andExpect(jsonPath("$.riskScore").doesNotExist());
+    }
+
+    @Test
+    @DisplayName("201 também quando a transação é rejeitada por regra: é resultado de negócio, não erro")
+    void rejectedByRuleIsStillCreated() throws Exception {
+        when(service.processTransaction(any(TransactionRequestDTO.class), any()))
+                .thenReturn(ProcessingResult.created(response(TransactionStatus.REJECTED)));
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("99999.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("REJECTED"));
+    }
+
+    @Test
+    @DisplayName("400 Problem Details: amount negativo")
+    void rejectsNegativeAmount() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("-5", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:validation-error"))
+                .andExpect(jsonPath("$.title").value("Dados inválidos"))
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.instance").value(URL))
+                .andExpect(jsonPath("$.timestamp").exists())
+                .andExpect(jsonPath("$.errors[0].field").value("amount"));
+
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    @DisplayName("400: mais de 2 casas decimais")
+    void rejectsTooManyDecimals() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("10.123", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors[0].field").value("amount"));
+    }
+
+    @Test
+    @DisplayName("400: campos obrigatórios ausentes")
+    void rejectsMissingFields() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.length()").value(4));
+    }
+
+    @Test
+    @DisplayName("400: pagador e recebedor iguais")
+    void rejectsSamePayerAndPayee() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("10.00", "PIX", PAYER, PAYER)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors[0].message", containsString("devem ser diferentes")));
+    }
+
+    @Test
+    @DisplayName("400: tipo de transação desconhecido lista os valores aceitos")
+    void rejectsUnknownTransactionType() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("10.00", "BOLETO", PAYER, PAYEE)))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:malformed-request"))
+                .andExpect(jsonPath("$.detail", containsString("transactionType")))
+                .andExpect(jsonPath("$.detail", containsString("CREDIT_CARD")));
+    }
+
+    @Test
+    @DisplayName("400: JSON malformado e corpo ausente")
+    void rejectsMalformedJsonAndMissingBody() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content("{payerId:"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:malformed-request"));
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    @DisplayName("400: campo desconhecido (fail-on-unknown-properties)")
+    void rejectsUnknownProperty() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"payerId":"%s","payeeId":"%s","amount":10.00,"transactionType":"PIX","riskScore":0.1}"""
+                                .formatted(PAYER, PAYEE)))
+                .andExpect(status().isBadRequest());
+    }
+    @Test
+    @DisplayName("409: conflito de concorrência otimista")
+    void optimisticLockConflict() throws Exception {
+        when(service.processTransaction(any(TransactionRequestDTO.class), any()))
+                .thenThrow(new ObjectOptimisticLockingFailureException(Transaction.class, UUID.randomUUID()));
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("10.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:concurrent-update"));
+    }
+
+    @Test
+    @DisplayName("500: erro inesperado devolve mensagem genérica, sem vazar o detalhe interno")
+    void unexpectedErrorDoesNotLeakDetails() throws Exception {
+        when(service.processTransaction(any(TransactionRequestDTO.class), any()))
+                .thenThrow(new IllegalStateException("segredo-interno-do-banco"));
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("10.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isInternalServerError())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:internal-error"))
+                .andExpect(jsonPath("$.detail", not(containsString("segredo"))));
+    }
+
+    // ===== Etapa 2: Location, idempotência e consulta =====
+
+    @Test
+    @DisplayName("201 traz Location apontando para a consulta da transação")
+    void createReturnsLocation() throws Exception {
+        TransactionResponseDTO created = response(TransactionStatus.APPROVED);
+        when(service.processTransaction(any(TransactionRequestDTO.class), any()))
+                .thenReturn(ProcessingResult.created(created));
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .content(body("100.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("Location", endsWith(URL + "/" + created.id())))
+                .andExpect(header().doesNotExist("Idempotent-Replayed"));
+    }
+
+    @Test
+    @DisplayName("repasse da Idempotency-Key ao serviço e Idempotent-Replayed na repetição")
+    void replayedRequestIsFlagged() throws Exception {
+        when(service.processTransaction(any(TransactionRequestDTO.class), eq("pedido-123")))
+                .thenReturn(ProcessingResult.replayed(response(TransactionStatus.APPROVED)));
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-123")
+                        .content(body("100.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("Idempotent-Replayed", "true"));
+    }
+
+    @Test
+    @DisplayName("422: Idempotency-Key reutilizada com outro payload")
+    void idempotencyKeyReuseIs422() throws Exception {
+        when(service.processTransaction(any(TransactionRequestDTO.class), any()))
+                .thenThrow(new IdempotencyKeyConflictException());
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-123")
+                        .content(body("100.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:idempotency-key-reuse"))
+                .andExpect(jsonPath("$.timestamp").exists());
+    }
+
+    @Test
+    @DisplayName("400: Idempotency-Key fora do formato")
+    void invalidIdempotencyKeyIs400() throws Exception {
+        when(service.processTransaction(any(TransactionRequestDTO.class), any()))
+                .thenThrow(new InvalidIdempotencyKeyException());
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "chave inválida")
+                        .content(body("100.00", "PIX", PAYER, PAYEE)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:invalid-idempotency-key"));
+    }
+
+    @Test
+    @DisplayName("GET /{id}: 200 com a transação, incluindo a nota de risco quando existe")
+    void findsById() throws Exception {
+        TransactionResponseDTO found = new TransactionResponseDTO(UUID.randomUUID(), UUID.fromString(PAYER),
+                UUID.fromString(PAYEE), new BigDecimal("6000.00"), TransactionType.PIX,
+                TransactionStatus.APPROVED, 12.5, LocalDateTime.of(2026, 10, 20, 12, 0));
+        when(service.findById(found.id())).thenReturn(found);
+
+        mockMvc.perform(get(URL + "/" + found.id()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(found.id().toString()))
+                .andExpect(jsonPath("$.riskScore").value(12.5));
+    }
+
+    @Test
+    @DisplayName("GET /{id}: 404 Problem Details quando não existe")
+    void findByIdNotFound() throws Exception {
+        UUID id = UUID.randomUUID();
+        when(service.findById(id)).thenThrow(new TransactionNotFoundException(id));
+
+        mockMvc.perform(get(URL + "/" + id))
+                .andExpect(status().isNotFound())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:transaction-not-found"))
+                .andExpect(jsonPath("$.instance").value(URL + "/" + id));
+    }
+
+    @Test
+    @DisplayName("GET /{id}: 400 quando o id não é UUID")
+    void findByIdWithInvalidUuid() throws Exception {
+        mockMvc.perform(get(URL + "/nao-e-uuid"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:malformed-request"));
+
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    @DisplayName("405: método não suportado também sai como Problem Details")
+    void methodNotAllowedIsProblemDetails() throws Exception {
+        mockMvc.perform(get(URL))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(405))
+                .andExpect(jsonPath("$.instance").value(URL))
+                .andExpect(jsonPath("$.timestamp").exists());
+    }
+}

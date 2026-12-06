@@ -1,0 +1,259 @@
+package br.com.auditpay.integration;
+
+import br.com.auditpay.domain.model.DecisionSource;
+import br.com.auditpay.domain.model.RiskAssessmentAudit;
+import br.com.auditpay.domain.model.RiskLevel;
+import br.com.auditpay.domain.model.RiskReason;
+import br.com.auditpay.domain.model.Transaction;
+import br.com.auditpay.domain.model.TransactionStatus;
+import br.com.auditpay.repository.IdempotencyRecordRepository;
+import br.com.auditpay.repository.RiskAssessmentAuditRepository;
+import br.com.auditpay.repository.TransactionRepository;
+import br.com.auditpay.support.FakeRiskScoringPort;
+import com.jayway.jsonpath.JsonPath;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/**
+ * Sobe a aplicação inteira (controller, service, domínio, JPA, Flyway e H2). A única peça trocada é a porta de
+ * pontuação, por um fake determinístico. Também prova que as migrations e as entidades estão alinhadas
+ * ({@code ddl-auto=validate}): se divergirem, o contexto nem sobe.
+ */
+@SpringBootTest
+@AutoConfigureMockMvc
+class TransactionIntegrationTest {
+
+    private static final String URL = "/api/v1/transactions";
+    private static final String PAYER = "11111111-1111-1111-1111-111111111111";
+    private static final String PAYEE = "22222222-2222-2222-2222-222222222222";
+
+    @TestConfiguration
+    static class FakeAiConfig {
+        @Bean
+        @Primary
+        FakeRiskScoringPort fakeRiskScoringPort() {
+            return new FakeRiskScoringPort();
+        }
+    }
+
+    @Autowired
+    private MockMvc mockMvc;
+    @Autowired
+    private TransactionRepository transactions;
+    @Autowired
+    private RiskAssessmentAuditRepository audits;
+    @Autowired
+    private IdempotencyRecordRepository idempotencyRecords;
+    @Autowired
+    private FakeRiskScoringPort ai;
+
+    @BeforeEach
+    void cleanDatabase() {
+        // Ordem respeita as chaves estrangeiras
+        idempotencyRecords.deleteAll();
+        audits.deleteAll();
+        transactions.deleteAll();
+        ai.reset();
+    }
+
+    private static String body(String amount, String type) {
+        return """
+                {"payerId":"%s","payeeId":"%s","amount":%s,"transactionType":"%s"}"""
+                .formatted(PAYER, PAYEE, amount, type);
+    }
+
+    private MvcResult create(String amount) throws Exception {
+        return mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(body(amount, "PIX")))
+                .andExpect(status().isCreated())
+                .andReturn();
+    }
+
+    private static UUID idOf(MvcResult result) throws Exception {
+        return UUID.fromString(JsonPath.read(result.getResponse().getContentAsString(), "$.id"));
+    }
+
+    private List<DecisionSource> auditTrail(UUID id) {
+        return audits.findByTransactionIdOrderByCreatedAtAsc(id).stream()
+                .map(RiskAssessmentAudit::getDecisionSource)
+                .toList();
+    }
+
+    @ParameterizedTest(name = "{0} ({1}) => {2}")
+    @DisplayName("IA indisponível: classifica pelas regras, responde 201 e persiste com versão 0")
+    @CsvSource({
+            "100.00,   PIX,         APPROVED",
+            "5000.00,  CREDIT_CARD, APPROVED",
+            "5000.01,  PIX,         UNDER_ANALYSIS",
+            "50000.00, CREDIT_CARD, UNDER_ANALYSIS",
+            "50000.01, PIX,         REJECTED"
+    })
+    void classifiesAndPersists(String amount, String type, TransactionStatus expected) throws Exception {
+        String json = mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(body(amount, type)))
+                .andExpect(status().isCreated())
+                .andExpect(header().exists("Location"))
+                .andExpect(jsonPath("$.status").value(expected.name()))
+                .andReturn().getResponse().getContentAsString();
+
+        Transaction saved = transactions.findById(UUID.fromString(JsonPath.read(json, "$.id"))).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(expected);
+        assertThat(saved.getAmount()).isEqualByComparingTo(amount);
+        assertThat(saved.getVersion()).isZero();
+        assertThat(saved.getCreatedAt()).isNotNull();
+        assertThat(saved.getRiskScore()).isNull();
+    }
+
+    @Test
+    @DisplayName("zona cinzenta + IA com nota baixa: APPROVED, nota gravada, versão incrementada e trilha completa")
+    void aiApprovesGreyZone() throws Exception {
+        ai.willScore(12, RiskLevel.LOW, RiskReason.NO_RISK_SIGNALS);
+
+        UUID id = idOf(create("6000.00"));
+
+        Transaction saved = transactions.findById(id).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(TransactionStatus.APPROVED);
+        assertThat(saved.getRiskScore()).isEqualTo(12.0);
+        assertThat(saved.getVersion()).isEqualTo(1L);
+        assertThat(auditTrail(id)).containsExactly(DecisionSource.HARD_RULES, DecisionSource.AI);
+    }
+
+    @Test
+    @DisplayName("zona cinzenta + IA falhando: permanece UNDER_ANALYSIS com auditoria AI_FALLBACK")
+    void aiFailureKeepsGreyZoneForHumans() throws Exception {
+        UUID id = idOf(create("6000.00"));
+
+        Transaction saved = transactions.findById(id).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(TransactionStatus.UNDER_ANALYSIS);
+        assertThat(saved.getRiskScore()).isNull();
+        assertThat(auditTrail(id)).containsExactly(DecisionSource.HARD_RULES, DecisionSource.AI_FALLBACK);
+    }
+
+    @Test
+    @DisplayName("limite acumulado de 24h: a terceira transação que estoura o limite diário é REJECTED")
+    void enforcesDailyLimit() throws Exception {
+        create("50000.00");
+        create("50000.00");
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(body("0.01", "PIX")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("REJECTED"));
+    }
+
+    @Test
+    @DisplayName("transações rejeitadas não contam para o limite diário")
+    void rejectedTransactionsDoNotCountTowardsDailyLimit() throws Exception {
+        create("90000.00"); // REJECTED pelo limite por transação
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(body("100.00", "PIX")))
+                .andExpect(jsonPath("$.status").value("APPROVED"));
+    }
+
+    @Test
+    @DisplayName("Idempotency-Key: a repetição devolve a mesma transação sem gravar outra")
+    void idempotentReplay() throws Exception {
+        String first = mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-1").content(body("100.00", "PIX")))
+                .andExpect(status().isCreated())
+                .andExpect(header().doesNotExist("Idempotent-Replayed"))
+                .andReturn().getResponse().getContentAsString();
+
+        String second = mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-1").content(body("100.0", "PIX")))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("Idempotent-Replayed", "true"))
+                .andReturn().getResponse().getContentAsString();
+
+        assertThat((String) JsonPath.read(second, "$.id")).isEqualTo(JsonPath.read(first, "$.id"));
+        assertThat(transactions.count()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("Idempotency-Key reutilizada com outro payload: 422 e nada novo gravado")
+    void idempotencyKeyReuseWithDifferentPayload() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-1").content(body("100.00", "PIX")))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-1").content(body("200.00", "PIX")))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:idempotency-key-reuse"));
+
+        assertThat(transactions.count()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("requisições simultâneas com a mesma Idempotency-Key geram uma única transação")
+    void concurrentRequestsWithSameKey() throws Exception {
+        Callable<String> call = () -> mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
+                        .header("Idempotency-Key", "pedido-concorrente").content(body("100.00", "PIX")))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+
+        List<String> responses;
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            List<Future<String>> futures = pool.invokeAll(List.of(call, call, call, call));
+            responses = futures.stream().map(future -> {
+                try {
+                    return future.get();
+                } catch (Exception ex) {
+                    throw new IllegalStateException(ex);
+                }
+            }).toList();
+        }
+
+        assertThat(responses).extracting(json -> (String) JsonPath.read(json, "$.id")).containsOnly(
+                (String) JsonPath.read(responses.get(0), "$.id"));
+        assertThat(transactions.count()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("GET /{id}: devolve o estado atual; 404 para id inexistente")
+    void findById() throws Exception {
+        ai.willScore(55, RiskLevel.MEDIUM, RiskReason.HIGH_AMOUNT);
+        UUID id = idOf(create("6000.00"));
+
+        mockMvc.perform(get(URL + "/" + id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UNDER_ANALYSIS"))
+                .andExpect(jsonPath("$.riskScore").value(55.0));
+
+        mockMvc.perform(get(URL + "/" + UUID.randomUUID()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.type").value("urn:auditpay:problem:transaction-not-found"));
+    }
+
+    @Test
+    @DisplayName("400 não grava nada no banco")
+    void invalidRequestIsNotPersisted() throws Exception {
+        mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(body("-10", "PIX")))
+                .andExpect(status().isBadRequest());
+
+        assertThat(transactions.count()).isZero();
+    }
+}
