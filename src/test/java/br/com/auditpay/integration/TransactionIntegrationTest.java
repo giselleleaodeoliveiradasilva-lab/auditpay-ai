@@ -9,7 +9,10 @@ import br.com.auditpay.domain.model.TransactionStatus;
 import br.com.auditpay.repository.IdempotencyRecordRepository;
 import br.com.auditpay.repository.RiskAssessmentAuditRepository;
 import br.com.auditpay.repository.TransactionRepository;
+import br.com.auditpay.infrastructure.metrics.RiskMetrics;
 import br.com.auditpay.support.FakeRiskScoringPort;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -17,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -47,6 +51,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
+@AutoConfigureObservability // o Spring Boot desliga a exportação de métricas em testes; aqui ela é parte do contrato
 class TransactionIntegrationTest {
 
     private static final String URL = "/api/v1/transactions";
@@ -72,6 +77,8 @@ class TransactionIntegrationTest {
     private IdempotencyRecordRepository idempotencyRecords;
     @Autowired
     private FakeRiskScoringPort ai;
+    @Autowired
+    private MeterRegistry meters;
 
     @BeforeEach
     void cleanDatabase() {
@@ -96,6 +103,16 @@ class TransactionIntegrationTest {
 
     private static UUID idOf(MvcResult result) throws Exception {
         return UUID.fromString(JsonPath.read(result.getResponse().getContentAsString(), "$.id"));
+    }
+
+    /** Contadores são acumulados entre testes (o contexto é compartilhado): compare sempre diferenças. */
+    private double decisions(String source, String status) {
+        Counter counter = meters.find(RiskMetrics.DECISIONS).tag("source", source).tag("status", status).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private double replays() {
+        return meters.get(RiskMetrics.IDEMPOTENT_REPLAYS).counter().count();
     }
 
     private List<DecisionSource> auditTrail(UUID id) {
@@ -210,6 +227,8 @@ class TransactionIntegrationTest {
     @Test
     @DisplayName("requisições simultâneas com a mesma Idempotency-Key geram uma única transação")
     void concurrentRequestsWithSameKey() throws Exception {
+        double approvedBefore = decisions("hard_rules", "approved");
+        double replaysBefore = replays();
         Callable<String> call = () -> mockMvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON)
                         .header("Idempotency-Key", "pedido-concorrente").content(body("100.00", "PIX")))
                 .andExpect(status().isCreated())
@@ -230,6 +249,29 @@ class TransactionIntegrationTest {
         assertThat(responses).extracting(json -> (String) JsonPath.read(json, "$.id")).containsOnly(
                 (String) JsonPath.read(responses.get(0), "$.id"));
         assertThat(transactions.count()).isEqualTo(1);
+        // As requisições que perderam a corrida sofreram rollback: a métrica conta só a decisão que foi gravada
+        assertThat(decisions("hard_rules", "approved") - approvedBefore).isEqualTo(1);
+        assertThat(replays() - replaysBefore).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("/actuator/prometheus expõe as métricas de negócio, sem valores nem identificadores")
+    void exposesBusinessMetrics() throws Exception {
+        create("100.00");
+        create("6000.00"); // IA indisponível: fallback
+
+        String scrape = mockMvc.perform(get("/actuator/prometheus"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+
+        assertThat(scrape)
+                .contains("auditpay_decisions_total{application=\"auditpay-ai\",source=\"hard_rules\",status=\"approved\"}")
+                .contains("auditpay_decisions_total{application=\"auditpay-ai\",source=\"ai_fallback\",status=\"under_analysis\"}")
+                .contains("auditpay_ai_scoring_seconds_count{application=\"auditpay-ai\",outcome=\"unavailable\"}")
+                .contains("auditpay_ai_scoring_seconds_bucket")
+                .contains("auditpay_idempotency_replays_total")
+                .doesNotContain(PAYER)
+                .doesNotContain(PAYEE);
     }
 
     @Test

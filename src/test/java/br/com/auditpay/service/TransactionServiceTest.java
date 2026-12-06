@@ -18,6 +18,10 @@ import br.com.auditpay.exception.IdempotencyKeyConflictException;
 import br.com.auditpay.exception.InvalidIdempotencyKeyException;
 import br.com.auditpay.exception.TransactionAlreadyResolvedException;
 import br.com.auditpay.exception.TransactionNotFoundException;
+import br.com.auditpay.infrastructure.metrics.RiskMetrics;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import br.com.auditpay.repository.IdempotencyRecordRepository;
 import br.com.auditpay.repository.RiskAssessmentAuditRepository;
 import br.com.auditpay.repository.TransactionRepository;
@@ -86,13 +90,15 @@ class TransactionServiceTest {
     private final FakeRiskScoringPort ai = new FakeRiskScoringPort();
     private final Map<UUID, Transaction> store = new HashMap<>();
     private TransactionService service;
+    private SimpleMeterRegistry meters;
 
     @BeforeEach
     void setUp() {
         HardRuleEngine rules = new HardRuleEngine(
                 new BigDecimal("5000.00"), new BigDecimal("50000.00"), new BigDecimal("100000.00"));
+        meters = new SimpleMeterRegistry();
         service = new TransactionService(transactions, idempotencyRecords, audits, rules,
-                new AiDecisionPolicy(30, 80), ai, transactionManager, FIXED_CLOCK);
+                new AiDecisionPolicy(30, 80), ai, transactionManager, FIXED_CLOCK, new RiskMetrics(meters));
 
         // Simula o JPA: atribui o id ao persistir e devolve a mesma instância nas leituras
         when(transactions.saveAndFlush(any(Transaction.class))).thenAnswer(invocation -> {
@@ -421,6 +427,65 @@ class TransactionServiceTest {
         void rejectsUnknownTransaction() {
             assertThatThrownBy(() -> service.review(UUID.randomUUID(), TransactionStatus.APPROVED))
                     .isInstanceOf(TransactionNotFoundException.class);
+        }
+    }
+
+    @Nested
+    @DisplayName("Métricas")
+    class Metrics {
+
+        private double decisions(String source, String status) {
+            Counter counter = meters.find(RiskMetrics.DECISIONS).tag("source", source).tag("status", status).counter();
+            return counter == null ? 0 : counter.count();
+        }
+
+        private long aiCalls(String outcome) {
+            Timer timer = meters.find(RiskMetrics.AI_SCORING).tag("outcome", outcome).timer();
+            return timer == null ? 0 : timer.count();
+        }
+
+        @Test
+        @DisplayName("regras duras: conta a decisão por fonte e status; sem chamada à IA")
+        void countsHardRuleDecisions() {
+            process("100.00");
+            process("60000.00");
+
+            assertThat(decisions("hard_rules", "approved")).isEqualTo(1);
+            assertThat(decisions("hard_rules", "rejected")).isEqualTo(1);
+            assertThat(meters.find(RiskMetrics.AI_SCORING).timers()).isEmpty();
+        }
+
+        @Test
+        @DisplayName("IA respondendo: mede a chamada como success e conta a decisão da IA")
+        void countsAiDecisions() {
+            ai.willScore(90, RiskLevel.HIGH, RiskReason.HIGH_AMOUNT);
+
+            process("6000.00");
+
+            assertThat(aiCalls("success")).isEqualTo(1);
+            assertThat(decisions("hard_rules", "under_analysis")).isEqualTo(1);
+            assertThat(decisions("ai", "rejected")).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("IA indisponível ou com erro inesperado: mede como unavailable/error e conta o fallback")
+        void countsAiFailures() {
+            process("6000.00"); // o fake começa indisponível
+            ai.willFailWith(new IllegalStateException("bug"));
+            process("7000.00");
+
+            assertThat(aiCalls("unavailable")).isEqualTo(1);
+            assertThat(aiCalls("error")).isEqualTo(1);
+            assertThat(decisions("ai_fallback", "under_analysis")).isEqualTo(2);
+        }
+
+        @Test
+        @DisplayName("revisão manual é contada como MANUAL_REVIEW")
+        void countsManualReview() {
+            UUID id = process("6000.00").transaction().id();
+            service.review(id, TransactionStatus.APPROVED);
+
+            assertThat(decisions("manual_review", "approved")).isEqualTo(1);
         }
     }
 

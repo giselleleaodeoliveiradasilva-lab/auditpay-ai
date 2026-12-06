@@ -1,5 +1,6 @@
 package br.com.auditpay.service;
 
+import br.com.auditpay.domain.model.DecisionSource;
 import br.com.auditpay.domain.model.IdempotencyRecord;
 import br.com.auditpay.domain.model.PayerActivity;
 import br.com.auditpay.domain.model.RiskAssessment;
@@ -18,6 +19,9 @@ import br.com.auditpay.exception.IdempotencyKeyConflictException;
 import br.com.auditpay.exception.InvalidIdempotencyKeyException;
 import br.com.auditpay.exception.TransactionAlreadyResolvedException;
 import br.com.auditpay.exception.TransactionNotFoundException;
+import br.com.auditpay.infrastructure.metrics.RiskMetrics;
+import br.com.auditpay.infrastructure.metrics.RiskMetrics.AiOutcome;
+import io.micrometer.core.instrument.Timer;
 import br.com.auditpay.repository.IdempotencyRecordRepository;
 import br.com.auditpay.repository.RiskAssessmentAuditRepository;
 import br.com.auditpay.repository.TransactionRepository;
@@ -71,6 +75,7 @@ public class TransactionService {
     private final AiDecisionPolicy aiPolicy;
     private final RiskScoringPort riskScoring;
     private final Clock clock;
+    private final RiskMetrics metrics;
     private final TransactionTemplate writeTx;
     private final TransactionTemplate readTx;
 
@@ -81,7 +86,8 @@ public class TransactionService {
                               AiDecisionPolicy aiPolicy,
                               RiskScoringPort riskScoring,
                               PlatformTransactionManager transactionManager,
-                              Clock clock) {
+                              Clock clock,
+                              RiskMetrics metrics) {
         this.transactions = transactions;
         this.idempotencyRecords = idempotencyRecords;
         this.audits = audits;
@@ -89,6 +95,7 @@ public class TransactionService {
         this.aiPolicy = aiPolicy;
         this.riskScoring = riskScoring;
         this.clock = clock;
+        this.metrics = metrics;
         this.writeTx = new TransactionTemplate(transactionManager);
         this.readTx = new TransactionTemplate(transactionManager);
         this.readTx.setReadOnly(true);
@@ -107,6 +114,7 @@ public class TransactionService {
         if (key != null) {
             Optional<ProcessingResult> replay = findReplay(key, fingerprint);
             if (replay.isPresent()) {
+                metrics.idempotentReplay();
                 return replay.get();
             }
         }
@@ -118,7 +126,9 @@ public class TransactionService {
         } catch (DataIntegrityViolationException ex) {
             // Duas requisições simultâneas com a mesma chave: a que perdeu a corrida cai aqui e repete o resultado
             if (key != null) {
-                return findReplay(key, fingerprint).orElseThrow(() -> ex);
+                ProcessingResult replayed = findReplay(key, fingerprint).orElseThrow(() -> ex);
+                metrics.idempotentReplay();
+                return replayed;
             }
             throw ex;
         }
@@ -159,6 +169,7 @@ public class TransactionService {
             transaction.resolveManually(decision);
             Transaction saved = transactions.saveAndFlush(transaction);
             audits.save(RiskAssessmentAudit.manualReview(id, decision, now()));
+            metrics.decisionRecorded(DecisionSource.MANUAL_REVIEW, decision);
 
             log.info("Transaction resolved by manual review: id={}, status={}", id, decision);
             return TransactionResponseDTO.from(saved);
@@ -177,6 +188,7 @@ public class TransactionService {
                 request.transactionType(), decision.status(), now));
 
         audits.save(RiskAssessmentAudit.hardRules(saved.getId(), decision.status(), decision.reasonCode(), now));
+        metrics.decisionRecorded(DecisionSource.HARD_RULES, decision.status());
 
         if (key != null) {
             // saveAndFlush: a violação da chave primária estoura aqui, não no commit
@@ -207,17 +219,23 @@ public class TransactionService {
         } catch (OptimisticLockingFailureException ex) {
             // Outra decisão (ex.: um analista) venceu a corrida: a dela prevalece e a da IA é descartada
             log.warn("Concurrent update while resolving transaction {}; discarding AI outcome", transactionId);
+            metrics.aiOutcomeDiscarded();
             return Objects.requireNonNull(readTx.execute(status -> transactions.findById(transactionId).orElseThrow()));
         }
     }
 
     /** Qualquer falha vira {@code Optional.empty()}: nunca se aprova nada por causa de um erro. */
     private Optional<RiskAssessment> requestAssessment(RiskAssessmentRequest assessmentRequest) {
+        Timer.Sample sample = metrics.startAiCall();
         try {
-            return Optional.of(riskScoring.assess(assessmentRequest));
+            RiskAssessment assessment = riskScoring.assess(assessmentRequest);
+            metrics.stopAiCall(sample, AiOutcome.SUCCESS);
+            return Optional.of(assessment);
         } catch (RiskScoringUnavailableException ex) {
+            metrics.stopAiCall(sample, AiOutcome.UNAVAILABLE);
             log.warn("AI scoring unavailable ({}); keeping transaction UNDER_ANALYSIS", ex.getMessage());
         } catch (RuntimeException ex) {
+            metrics.stopAiCall(sample, AiOutcome.ERROR);
             log.error("Unexpected error in AI scoring; keeping transaction UNDER_ANALYSIS", ex);
         }
         return Optional.empty();
@@ -230,11 +248,13 @@ public class TransactionService {
 
         if (transaction.getStatus() != TransactionStatus.UNDER_ANALYSIS) {
             log.info("Transaction {} already resolved as {}; discarding AI outcome", transactionId, transaction.getStatus());
+            metrics.aiOutcomeDiscarded();
             return transaction;
         }
 
         if (assessment.isEmpty()) {
             audits.save(RiskAssessmentAudit.aiFallback(transactionId, transaction.getStatus(), REASON_AI_UNAVAILABLE, now));
+            metrics.decisionRecorded(DecisionSource.AI_FALLBACK, transaction.getStatus());
             return transaction;
         }
 
@@ -242,6 +262,7 @@ public class TransactionService {
         TransactionStatus finalStatus = aiPolicy.decide(result);
         transaction.applyRiskAssessment(result.score(), finalStatus); // @Version protege no commit
         audits.save(RiskAssessmentAudit.ai(transactionId, finalStatus, result, now));
+        metrics.decisionRecorded(DecisionSource.AI, finalStatus);
 
         log.info("Transaction resolved by AI: id={}, status={}, level={}", transactionId, finalStatus, result.level());
         return transaction;
