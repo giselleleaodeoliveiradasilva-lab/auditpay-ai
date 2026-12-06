@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Só leitura do código: o workflow não publica nada nem altera o repositório
+permissions:
+  contents: read
+
+# Um novo push na mesma branch cancela a execução anterior
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build e testes (Java 21)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Java 21 (Temurin) com cache do Maven
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # Compila, roda os testes unitários e de integração (H2) e empacota.
+      # A IA fica desligada (spring.ai.model.chat=none nos testes): nenhuma chave ou rede externa é usada.
+      - name: Build e testes
+        run: ./mvnw -B -ntp verify
+
+      - name: Publica relatórios de teste em caso de falha
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          retention-days: 7
