@@ -58,8 +58,8 @@ O processamento acontece em **três fases**, e a chamada à IA fica **fora de qu
 ## Stack
 
 Java 21 · Spring Boot 3.5 (Web, Data JPA, Validation, Actuator) · Spring AI 1.0 (`ChatClient`, Anthropic) ·
-Flyway · H2 (desenvolvimento e testes) / PostgreSQL (produção) · springdoc-openapi (Swagger UI) ·
-JUnit 5, Mockito, AssertJ, MockMvc.
+Flyway · H2 (desenvolvimento) / PostgreSQL 17 (produção) · Micrometer + Prometheus · springdoc-openapi
+(Swagger UI) · Docker e Docker Compose · JUnit 5, Mockito, AssertJ, MockMvc, Testcontainers.
 
 ## Como rodar
 
@@ -78,6 +78,22 @@ humana. Não é preciso nenhuma chave.
 | Swagger UI | http://localhost:8080/swagger-ui.html |
 | Especificação OpenAPI | http://localhost:8080/v3/api-docs |
 | Health check | http://localhost:8080/actuator/health |
+| Métricas (Prometheus) | http://localhost:8080/actuator/prometheus |
+
+### Com Docker Compose (aplicação + PostgreSQL)
+
+Só precisa de Docker; não precisa de JDK.
+
+```bash
+docker compose up --build          # http://localhost:8080/swagger-ui.html
+docker compose down -v             # derruba e apaga o volume do banco
+```
+
+Sobe a aplicação no perfil `prod` contra um PostgreSQL 17, com as migrations aplicadas pelo Flyway na subida.
+A imagem é construída em duas etapas (build com o Maven Wrapper; runtime só com JRE), roda com usuário sem
+privilégios e usa as camadas do Spring Boot para builds incrementais. As senhas do arquivo são só para uso
+local; para trocá-las ou ligar a IA, crie um `.env` (ignorado pelo git) com `POSTGRES_PASSWORD`,
+`AUDITPAY_AI_PROVIDER=anthropic` e `ANTHROPIC_API_KEY`.
 
 ### Coleção do Postman
 
@@ -159,6 +175,30 @@ curl -X POST http://localhost:8080/api/v1/transactions/492bc5a8-4991-49a7-8008-7
  "timestamp":"2026-12-06T19:44:59.469734600Z"}
 ```
 
+## Observabilidade
+
+Métricas de negócio em `/actuator/prometheus`, além das padrão do Spring Boot (HTTP, JVM, pool de conexões).
+As etiquetas são de baixa cardinalidade e **nunca** levam valores, ids de transação ou de pagador.
+
+| Métrica | Tipo | Etiquetas | O que responde |
+|---|---|---|---|
+| `auditpay_decisions_total` | contador | `source`, `status` | Quantas decisões cada fonte toma (regras, IA, fallback, analista) e com qual resultado |
+| `auditpay_ai_scoring_seconds` | timer + histograma | `outcome` (`success`, `unavailable`, `error`) | Latência da IA (p95/p99) e taxa de falha |
+| `auditpay_ai_discarded_total` | contador | | Decisões da IA descartadas porque um analista decidiu antes |
+| `auditpay_idempotency_replays_total` | contador | | Requisições repetidas respondidas pela `Idempotency-Key` |
+
+As decisões são contadas **só depois do commit**: uma gravação desfeita (ex.: a requisição que perde a corrida
+da idempotência) não infla os números. Exemplos de consultas:
+
+```promql
+# Fração da zona cinzenta que a IA não conseguiu decidir (vai para humanos)
+sum(rate(auditpay_decisions_total{source="ai_fallback"}[5m]))
+  / sum(rate(auditpay_decisions_total{source="hard_rules",status="under_analysis"}[5m]))
+
+# p95 da latência da IA
+histogram_quantile(0.95, sum by (le) (rate(auditpay_ai_scoring_seconds_bucket[5m])))
+```
+
 ## Configuração
 
 | Propriedade | Padrão | Descrição |
@@ -178,11 +218,18 @@ Valores incoerentes (ex.: limite máximo menor que o limiar) impedem a aplicaç�
 ./mvnw test
 ```
 
-Os testes são **determinísticos**: relógio fixo, banco H2 e um fake da porta de pontuação; nenhum teste chama um
-modelo real nem depende de rede. Cobrem regras de domínio, o adaptador de IA (prazo, recusa, respostas inválidas,
-blocos de raciocínio, prompt sem dados pessoais), o orquestrador, o contrato HTTP e fluxos de ponta a ponta
-(incluindo requisições simultâneas com a mesma `Idempotency-Key`). O CI roda `./mvnw verify` a cada push e pull
-request.
+Os testes são **determinísticos**: relógio fixo e um fake da porta de pontuação; nenhum teste chama um modelo
+real. Cobrem regras de domínio, o adaptador de IA (prazo, recusa, respostas inválidas, blocos de raciocínio,
+prompt sem dados pessoais), o orquestrador, as métricas, o contrato HTTP e fluxos de ponta a ponta (incluindo
+requisições simultâneas com a mesma `Idempotency-Key`).
+
+A suíte de ponta a ponta roda **duas vezes**: em H2 e contra um **PostgreSQL 17 real** via Testcontainers, que
+prova migrations, constraints, precisão de datas e concorrência no banco de produção. Sem Docker na máquina, a
+parte do PostgreSQL é pulada.
+
+O CI roda a cada push e pull request:
+- `./mvnw verify`, exigindo que a suíte do PostgreSQL tenha rodado;
+- o `docker compose` completo, com um teste de fumaça (criação, rejeição, revisão manual e métricas).
 
 ## Estrutura
 
@@ -196,18 +243,21 @@ src/main/java/br/com/auditpay
 │   └── port/          RiskScoringPort: a fronteira com qualquer motor de IA
 ├── infrastructure/
 │   ├── ai/            Adaptador Spring AI e adaptador desligado
-│   └── config/        Propriedades, Clock, OpenAPI
+│   ├── config/        Propriedades, Clock, OpenAPI
+│   └── metrics/       Métricas de negócio (Micrometer)
 ├── repository/        Spring Data JPA
 ├── dto/               Contratos de entrada e saída
 └── exception/         Tratamento global RFC 7807
 src/main/resources/db/migration   Flyway (V1 a V3)
 postman/                          Coleção do Postman
+Dockerfile, docker-compose.yml    Imagem e ambiente local com PostgreSQL
 ```
 
 ## Limitações conhecidas e próximos passos
 
 - **Sem autenticação**: a API é aberta, inclusive a revisão manual, que não registra quem decidiu. Em produção,
   exigiria autenticação e o analista na trilha de auditoria.
-- **PostgreSQL**: os testes rodam em H2 (modo PostgreSQL). Testes com Testcontainers e um `docker-compose` estão
-  entre os próximos passos.
-- **Observabilidade**: métricas por fonte de decisão e latência da IA (Micrometer) ainda não foram expostas.
+- **Actuator na mesma porta**: `/actuator/prometheus` e `/actuator/metrics` ficam abertos junto com a API. Em
+  produção, deveriam ir para uma porta de gerenciamento interna (`management.server.port`) ou exigir
+  autenticação.
+- **Tracing**: não há rastreamento distribuído (OpenTelemetry); as métricas e os logs são a observabilidade atual.

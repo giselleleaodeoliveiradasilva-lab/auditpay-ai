@@ -1,0 +1,55 @@
+# Ambiente local completo: aplicação no perfil prod + PostgreSQL.
+#   docker compose up --build        sobe tudo (http://localhost:8080/swagger-ui.html)
+#   docker compose up -d --build --wait   em segundo plano, esperando a aplicação ficar pronta
+#   docker compose down -v           derruba e apaga o volume do banco
+#
+# As credenciais abaixo são só para uso local. Para trocar, crie um arquivo .env (já ignorado pelo git)
+# com POSTGRES_PASSWORD=... Para ligar a IA: AUDITPAY_AI_PROVIDER=anthropic e ANTHROPIC_API_KEY=... no .env.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: auditpay
+      POSTGRES_USER: auditpay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-auditpay-local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auditpay -d auditpay"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    image: auditpay-ai:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_URL: jdbc:postgresql://postgres:5432/auditpay
+      DB_USERNAME: auditpay
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-auditpay-local}
+      # Ambiente de demonstração: documentação ligada (em produção real ela fica desligada por padrão)
+      API_DOCS_ENABLED: "true"
+      # IA desligada por padrão: a zona cinzenta fica para análise humana
+      AUDITPAY_AI_PROVIDER: ${AUDITPAY_AI_PROVIDER:-none}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    # Pronta quando o readiness do Actuator responde UP (bash puro: a imagem não precisa de curl)
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 768m
+
+volumes:
+  postgres-data:

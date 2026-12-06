@@ -1,0 +1,14 @@
+# Só o necessário para o build vai para o contexto do Docker
+target/
+.git/
+.github/
+.idea/
+.vscode/
+*.iml
+postman/
+HELP.md
+README.md
+docker-compose.yml
+Dockerfile
+.dockerignore
+.env

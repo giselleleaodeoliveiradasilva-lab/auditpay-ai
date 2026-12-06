@@ -31,10 +31,17 @@ jobs:
           java-version: '21'
           cache: maven
 
-      # Compila, roda os testes unitários e de integração (H2) e empacota.
+      # Compila, roda os testes unitários e de integração (H2 e PostgreSQL via Testcontainers) e empacota.
       # A IA fica desligada (spring.ai.model.chat=none nos testes): nenhuma chave ou rede externa é usada.
       - name: Build e testes
         run: ./mvnw -B -ntp verify
+
+      # Sem Docker, a suíte do PostgreSQL é pulada em silêncio; aqui ela é obrigatória
+      - name: Confere que a suíte do PostgreSQL rodou
+        run: |
+          REPORT=target/surefire-reports/TEST-br.com.auditpay.integration.PostgresIntegrationTest.xml
+          grep -o '<testsuite [^>]*>' "$REPORT"
+          grep -q 'skipped="0"' "$REPORT"
 
       - name: Publica relatórios de teste em caso de falha
         if: failure()
@@ -43,3 +50,48 @@ jobs:
           name: surefire-reports
           path: target/surefire-reports/
           retention-days: 7
+
+  # Sobe o ambiente do docker-compose.yml (imagem da aplicação + PostgreSQL) e faz um teste de fumaça
+  compose:
+    name: Docker Compose (imagem + PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build e subida do ambiente
+        run: docker compose up -d --build --wait --wait-timeout 240
+
+      - name: Teste de fumaça
+        run: |
+          set -euo pipefail
+          BASE=http://localhost:8080
+          expect() { grep -q -- "$2" <<< "$1" || { echo "esperado '$2' em: $1"; exit 1; }; }
+          post() {
+            curl -fsS -X POST "$BASE/api/v1/transactions" -H 'Content-Type: application/json' \
+              -d "{\"payerId\":\"$(uuidgen)\",\"payeeId\":\"$(uuidgen)\",\"amount\":$1,\"transactionType\":\"PIX\"}"
+          }
+
+          expect "$(curl -fsS "$BASE/actuator/health")" '"status":"UP"'
+          expect "$(post 200.00)" '"status":"APPROVED"'
+          expect "$(post 60000.00)" '"status":"REJECTED"'
+
+          GREY=$(post 7500.00); echo "$GREY"
+          expect "$GREY" '"status":"UNDER_ANALYSIS"'
+          ID=$(sed -E 's/.*"id":"([^"]+)".*/\1/' <<< "$GREY")
+          expect "$(curl -fsS -X POST "$BASE/api/v1/transactions/$ID/review" \
+            -H 'Content-Type: application/json' -d '{"decision":"APPROVED"}')" '"status":"APPROVED"'
+
+          METRICS=$(curl -fsS "$BASE/actuator/prometheus" | grep '^auditpay_decisions_total'); echo "$METRICS"
+          expect "$METRICS" 'source="manual_review",status="approved"'
+          echo "Fumaça OK: imagem + PostgreSQL + migrations + API + métricas"
+
+      - name: Logs em caso de falha
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Derruba o ambiente
+        if: always()
+        run: docker compose down -v
