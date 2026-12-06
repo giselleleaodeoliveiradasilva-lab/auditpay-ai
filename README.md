@@ -1,5 +1,6 @@
 # AuditPay AI
 
+[![CI](https://github.com/giselleleaodeoliveiradasilva-lab/auditpay-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/giselleleaodeoliveiradasilva-lab/auditpay-ai/actions/workflows/ci.yml)
 ![Java 21](https://img.shields.io/badge/Java-21-orange)
 ![Spring Boot 3.5](https://img.shields.io/badge/Spring%20Boot-3.5-6DB33F)
 ![Spring AI](https://img.shields.io/badge/Spring%20AI-1.0-6DB33F)
