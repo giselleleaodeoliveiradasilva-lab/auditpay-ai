@@ -1,0 +1,587 @@
+{
+  "info": {
+    "name": "AuditPay AI",
+    "description": "Fluxos principais da API do AuditPay AI: motor de análise de risco de transações.\n\n**Como usar:** suba a aplicação (`./mvnw spring-boot:run`) e rode a coleção inteira pelo *Runner* ou cada requisição na ordem. A primeira requisição gera um `payerId` novo a cada execução, então a coleção pode ser rodada várias vezes sem esbarrar no limite acumulado de 24h.\n\nOs resultados esperados assumem a **IA desligada** (padrão): a zona cinzenta permanece em `UNDER_ANALYSIS` para análise humana.\n\nDocumentação interativa: `{{baseUrl}}/swagger-ui.html`.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080",
+      "type": "string"
+    },
+    {
+      "key": "payerId",
+      "value": "11111111-1111-1111-1111-111111111111",
+      "type": "string"
+    },
+    {
+      "key": "payeeId",
+      "value": "22222222-2222-2222-2222-222222222222",
+      "type": "string"
+    },
+    {
+      "key": "transactionId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "idempotencyKey",
+      "value": "pedido-demo-0001",
+      "type": "string"
+    },
+    {
+      "key": "idempotentTransactionId",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "00 - Health check",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/actuator/health",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "actuator",
+            "health"
+          ]
+        },
+        "description": "Confirma que a aplicação está no ar."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Aplicação UP', () => {",
+              "  pm.response.to.have.status(200);",
+              "  pm.expect(pm.response.json().status).to.eql('UP');",
+              "});"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "01 - Criação de transações",
+      "item": [
+        {
+          "name": "01.1 - Aprovada (R$ 200,00)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "Valor até o limiar de análise (R$ 5.000,00): **201** com `APPROVED`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payeeId}}\",\n  \"amount\": 200.00,\n  \"transactionType\": \"PIX\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Pagador novo a cada execução: a coleção pode ser rodada várias vezes sem atingir o limite de 24h",
+                  "pm.collectionVariables.set('payerId', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "const json = pm.response.json();",
+                  "pm.test('status APPROVED', () => pm.expect(json.status).to.eql('APPROVED'));",
+                  "pm.test('Location aponta para a consulta', () => {",
+                  "  pm.expect(pm.response.headers.get('Location')).to.include('/api/v1/transactions/' + json.id);",
+                  "});",
+                  "pm.collectionVariables.set('transactionId', json.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "01.2 - Zona cinzenta (R$ 7.500,00)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "Acima do limiar de análise: vai para a IA. Com a IA desligada (padrão), fica em **`UNDER_ANALYSIS`** para análise humana, sem `riskScore`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payeeId}}\",\n  \"amount\": 7500.00,\n  \"transactionType\": \"PIX\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "const json = pm.response.json();",
+                  "pm.test('status UNDER_ANALYSIS (IA desligada: fallback para análise humana)', () => {",
+                  "  pm.expect(json.status).to.eql('UNDER_ANALYSIS');",
+                  "});",
+                  "pm.test('sem riskScore (a IA não pontuou)', () => pm.expect(json).to.not.have.property('riskScore'));",
+                  "pm.collectionVariables.set('transactionId', json.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "01.3 - Rejeitada por limite (R$ 60.000,00)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "Acima do limite máximo por transação (R$ 50.000,00): **201** com `REJECTED`. A rejeição por regra é um resultado de negócio persistido para auditoria, não um erro HTTP.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payeeId}}\",\n  \"amount\": 60000.00,\n  \"transactionType\": \"CREDIT_CARD\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created (rejeição é resultado de negócio)', () => pm.response.to.have.status(201));",
+                  "pm.test('status REJECTED', () => pm.expect(pm.response.json().status).to.eql('REJECTED'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "02 - Idempotência",
+      "item": [
+        {
+          "name": "02.1 - Primeira requisição com Idempotency-Key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "Cria a transação e associa a chave `{{idempotencyKey}}` a ela.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payeeId}}\",\n  \"amount\": 350.00,\n  \"transactionType\": \"PIX\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Chave nova a cada execução da coleção; as requisições 02.2 e 02.3 reutilizam esta mesma chave",
+                  "pm.collectionVariables.set('idempotencyKey', 'pedido-' + Date.now());"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "pm.test('não é repetição', () => pm.expect(pm.response.headers.has('Idempotent-Replayed')).to.be.false);",
+                  "pm.collectionVariables.set('idempotentTransactionId', pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02.2 - Repetição: mesma chave e mesmo payload",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "Devolve a **mesma** transação, sem criar outra, com `Idempotent-Replayed: true`. O valor `350.0` é equivalente a `350.00`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payeeId}}\",\n  \"amount\": 350.0,\n  \"transactionType\": \"PIX\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "pm.test('Idempotent-Replayed: true', () => {",
+                  "  pm.expect(pm.response.headers.get('Idempotent-Replayed')).to.eql('true');",
+                  "});",
+                  "pm.test('mesmo id da primeira requisição', () => {",
+                  "  pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get('idempotentTransactionId'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02.3 - Mesma chave com payload diferente (422)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "Reutilizar a chave com outro payload é recusado com **422** (`idempotency-key-reuse`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payeeId}}\",\n  \"amount\": 999.00,\n  \"transactionType\": \"PIX\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 Unprocessable Entity', () => pm.response.to.have.status(422));",
+                  "pm.test('Content-Type é application/problem+json (RFC 7807)', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});",
+                  "pm.test('type idempotency-key-reuse', () => {",
+                  "  pm.expect(pm.response.json().type).to.eql('urn:auditpay:problem:idempotency-key-reuse');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "03 - Consulta",
+      "item": [
+        {
+          "name": "03.1 - Consulta por id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions/{{transactionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions",
+                "{{transactionId}}"
+              ]
+            },
+            "description": "Consulta a última transação criada pela coleção (`{{transactionId}}`)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('é a transação pedida', () => {",
+                  "  pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get('transactionId'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03.2 - Consulta de id inexistente (404)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions/00000000-0000-0000-0000-000000000000",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions",
+                "00000000-0000-0000-0000-000000000000"
+              ]
+            },
+            "description": "UUID que não existe: **404** em RFC 7807."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('404 Not Found', () => pm.response.to.have.status(404));",
+                  "pm.test('Content-Type é application/problem+json (RFC 7807)', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});",
+                  "pm.test('type transaction-not-found', () => {",
+                  "  pm.expect(pm.response.json().type).to.eql('urn:auditpay:problem:transaction-not-found');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "04 - Erros de validação (400)",
+      "item": [
+        {
+          "name": "04.1 - Valor negativo",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "**400** `validation-error` com a lista `errors[]` apontando o campo.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payeeId}}\",\n  \"amount\": -50.00,\n  \"transactionType\": \"PIX\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 Bad Request', () => pm.response.to.have.status(400));",
+                  "pm.test('Content-Type é application/problem+json (RFC 7807)', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});",
+                  "const json = pm.response.json();",
+                  "pm.test('type validation-error', () => pm.expect(json.type).to.eql('urn:auditpay:problem:validation-error'));",
+                  "pm.test('erro no campo amount', () => pm.expect(json.errors[0].field).to.eql('amount'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04.2 - Pagador igual ao recebedor",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ]
+            },
+            "description": "Pagador e recebedor não podem ser a mesma parte: **400** `validation-error`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payerId\": \"{{payerId}}\",\n  \"payeeId\": \"{{payerId}}\",\n  \"amount\": 100.00,\n  \"transactionType\": \"PIX\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 Bad Request', () => pm.response.to.have.status(400));",
+                  "pm.test('Content-Type é application/problem+json (RFC 7807)', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});",
+                  "pm.test('mensagem de partes distintas', () => {",
+                  "  pm.expect(pm.response.json().errors[0].message).to.include('devem ser diferentes');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

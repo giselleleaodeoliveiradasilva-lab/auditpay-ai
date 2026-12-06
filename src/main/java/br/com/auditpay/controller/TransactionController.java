@@ -4,8 +4,18 @@ import br.com.auditpay.dto.TransactionRequestDTO;
 import br.com.auditpay.dto.TransactionResponseDTO;
 import br.com.auditpay.service.ProcessingResult;
 import br.com.auditpay.service.TransactionService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.enums.ParameterIn;
+import io.swagger.v3.oas.annotations.headers.Header;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.ExampleObject;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -25,10 +35,12 @@ import java.util.UUID;
  */
 @RestController
 @RequestMapping("/api/v1/transactions")
+@Tag(name = "Transações", description = "Submissão de transações à análise de risco e consulta do resultado")
 public class TransactionController {
 
     static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
     static final String IDEMPOTENT_REPLAYED_HEADER = "Idempotent-Replayed";
+    private static final String PROBLEM_JSON = "application/problem+json";
 
     private final TransactionService service;
 
@@ -47,9 +59,54 @@ public class TransactionController {
      *       payload diferente.</li>
      * </ul>
      */
+    @Operation(
+            summary = "Submete uma transação à análise de risco",
+            description = """
+                    Avalia a transação pelas regras duras e, na zona cinzenta, pela IA. O resultado vem no campo \
+                    `status`: `APPROVED`, `UNDER_ANALYSIS` ou `REJECTED`. **Rejeição por regra também é 201**: \
+                    é um resultado de negócio, persistido para auditoria.
+
+                    Envie `Idempotency-Key` para tornar a chamada segura contra repetição: a mesma chave com o \
+                    mesmo payload devolve a transação original (com `Idempotent-Replayed: true`); com payload \
+                    diferente, devolve 422.""")
+    @ApiResponse(responseCode = "201", description = "Transação processada (veja o campo status)",
+            headers = {
+                    @Header(name = "Location", description = "URL de consulta da transação"),
+                    @Header(name = IDEMPOTENT_REPLAYED_HEADER,
+                            description = "`true` quando a resposta é a repetição de uma Idempotency-Key já usada")
+            },
+            content = @Content(schema = @Schema(implementation = TransactionResponseDTO.class)))
+    @ApiResponse(responseCode = "400", description = "Payload inválido ou Idempotency-Key fora do formato",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class),
+                    examples = @ExampleObject(name = "validation-error", value = """
+                            {"type":"urn:auditpay:problem:validation-error","title":"Dados inválidos","status":400,
+                             "detail":"Um ou mais campos são inválidos.","instance":"/api/v1/transactions",
+                             "errors":[{"field":"amount","message":"amount deve ser maior que zero"}],
+                             "timestamp":"2026-12-06T19:44:59.469Z"}""")))
+    @ApiResponse(responseCode = "409", description = "Conflito de concorrência ou de integridade",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "422", description = "Idempotency-Key reutilizada com payload diferente",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
     @PostMapping
     public ResponseEntity<TransactionResponseDTO> create(
+            @io.swagger.v3.oas.annotations.parameters.RequestBody(content = @Content(examples = {
+                    @ExampleObject(name = "Aprovada (R$ 200,00)", value = """
+                            {"payerId":"11111111-1111-1111-1111-111111111111",
+                             "payeeId":"22222222-2222-2222-2222-222222222222",
+                             "amount":200.00,"transactionType":"PIX"}"""),
+                    @ExampleObject(name = "Zona cinzenta (R$ 7.500,00)", value = """
+                            {"payerId":"11111111-1111-1111-1111-111111111111",
+                             "payeeId":"22222222-2222-2222-2222-222222222222",
+                             "amount":7500.00,"transactionType":"PIX"}"""),
+                    @ExampleObject(name = "Rejeitada por limite (R$ 60.000,00)", value = """
+                            {"payerId":"11111111-1111-1111-1111-111111111111",
+                             "payeeId":"22222222-2222-2222-2222-222222222222",
+                             "amount":60000.00,"transactionType":"CREDIT_CARD"}""")
+            }))
             @Valid @RequestBody TransactionRequestDTO request,
+            @Parameter(in = ParameterIn.HEADER, name = IDEMPOTENCY_KEY_HEADER, required = false,
+                    description = "Chave de idempotência: 1 a 100 caracteres entre letras, números, '.', '_', '-' e ':'",
+                    example = "pedido-2026-0001")
             @RequestHeader(name = IDEMPOTENCY_KEY_HEADER, required = false) String idempotencyKey) {
         ProcessingResult result = service.processTransaction(request, idempotencyKey);
         URI location = ServletUriComponentsBuilder.fromCurrentRequestUri()
@@ -65,8 +122,17 @@ public class TransactionController {
     }
 
     /** Consulta o estado atual de uma transação. {@code 404} se não existir. */
+    @Operation(summary = "Consulta uma transação",
+            description = "Devolve o estado atual, incluindo a nota de risco (`riskScore`) quando a IA pontuou.")
+    @ApiResponse(responseCode = "200", description = "Transação encontrada")
+    @ApiResponse(responseCode = "400", description = "O id não é um UUID",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "404", description = "Transação inexistente",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
     @GetMapping("/{id}")
-    public TransactionResponseDTO findById(@PathVariable UUID id) {
+    public TransactionResponseDTO findById(
+            @Parameter(description = "Id da transação", example = "7b0ad6d4-a3cd-4f51-b400-64f4e9e8962d")
+            @PathVariable UUID id) {
         return service.findById(id);
     }
 }

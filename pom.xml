@@ -13,7 +13,7 @@
             troque apenas esta versão (o código da Etapa 1 não depende de recursos exclusivos da 3.5).
             Use sempre a última patch disponível.
         -->
-        <version>3.5.0</version>
+        <version>3.5.16</version>
         <relativePath/>
     </parent>
 
@@ -27,6 +27,10 @@
         <java.version>21</java.version>
         <!-- Use a última versão 1.x do Spring AI (https://docs.spring.io/spring-ai) -->
         <spring-ai.version>1.0.0</spring-ai.version>
+        <!-- springdoc 2.8.x é a linha para Spring Boot 3.x (a 3.x do springdoc é para Boot 4) -->
+        <springdoc.version>2.8.17</springdoc.version>
+        <!-- Mesma versão do swagger-core usado pelo springdoc acima (o Spring AI 1.0.0 traria a 2.2.25) -->
+        <swagger-core.version>2.2.47</swagger-core.version>
     </properties>
 
     <dependencyManagement>
@@ -37,6 +41,21 @@
                 <version>${spring-ai.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <!--
+                O Spring AI traz swagger-annotations 2.2.25 e, por vir antes na árvore, venceria a versão exigida
+                pelo springdoc: /v3/api-docs quebraria com NoSuchMethodError (Schema.$dynamicRef). Ao trocar a
+                versão do springdoc, atualize swagger-core.version junto.
+            -->
+            <dependency>
+                <groupId>io.swagger.core.v3</groupId>
+                <artifactId>swagger-annotations-jakarta</artifactId>
+                <version>${swagger-core.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.swagger.core.v3</groupId>
+                <artifactId>swagger-annotations</artifactId>
+                <version>${swagger-core.version}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>
@@ -71,6 +90,13 @@
         <dependency>
             <groupId>org.springframework.ai</groupId>
             <artifactId>spring-ai-starter-model-anthropic</artifactId>
+        </dependency>
+
+        <!-- Documentação OpenAPI 3 + Swagger UI (/swagger-ui.html, /v3/api-docs) -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+            <version>${springdoc.version}</version>
         </dependency>
 
         <!-- Migrations versionadas do esquema -->
