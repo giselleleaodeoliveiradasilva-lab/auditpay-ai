@@ -217,6 +217,10 @@ curl -H "Authorization: Bearer $TOKEN" \
   "decidedBy":"analista-local","createdAt":"2026-12-06T19:52:10.120334Z"}]
 ```
 
+`decidedBy` só aparece nas revisões manuais. As decisões automáticas e as revisões gravadas antes da migração V4 não
+têm analista. A migração **V4** criou a coluna `decided_by` na trilha de auditoria e o índice `(status, created_at)`
+que atende à fila do analista.
+
 ### Erros (RFC 7807)
 
 | Status | `type` | Quando |
