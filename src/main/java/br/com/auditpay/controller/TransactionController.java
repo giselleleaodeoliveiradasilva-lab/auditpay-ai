@@ -1,5 +1,8 @@
 package br.com.auditpay.controller;
 
+import br.com.auditpay.domain.model.TransactionStatus;
+import br.com.auditpay.dto.AuditEntryDTO;
+import br.com.auditpay.dto.PageResponseDTO;
 import br.com.auditpay.dto.ReviewRequestDTO;
 import br.com.auditpay.dto.TransactionRequestDTO;
 import br.com.auditpay.dto.TransactionResponseDTO;
@@ -9,25 +12,31 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import io.swagger.v3.oas.annotations.headers.Header;
+import io.swagger.v3.oas.annotations.media.ArraySchema;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.ExampleObject;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
 import java.net.URI;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -36,12 +45,13 @@ import java.util.UUID;
  */
 @RestController
 @RequestMapping("/api/v1/transactions")
-@Tag(name = "Transações", description = "Submissão de transações à análise de risco e consulta do resultado")
+@Tag(name = "Transações", description = "Submissão à análise de risco, consulta, fila de revisão e auditoria")
 public class TransactionController {
 
     static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
     static final String IDEMPOTENT_REPLAYED_HEADER = "Idempotent-Replayed";
     private static final String PROBLEM_JSON = "application/problem+json";
+    static final int MAX_PAGE_SIZE = 100;
 
     private final TransactionService service;
 
@@ -69,7 +79,9 @@ public class TransactionController {
 
                     Envie `Idempotency-Key` para tornar a chamada segura contra repetição: a mesma chave com o \
                     mesmo payload devolve a transação original (com `Idempotent-Replayed: true`); com payload \
-                    diferente, devolve 422.""")
+                    diferente, devolve 422.
+
+                    Escopo exigido: `transactions:write`.""")
     @ApiResponse(responseCode = "201", description = "Transação processada (veja o campo status)",
             headers = {
                     @Header(name = "Location", description = "URL de consulta da transação"),
@@ -133,7 +145,10 @@ public class TransactionController {
 
                     Transação já decidida (pelas regras, pela IA ou por outro analista) → **409** \
                     `transaction-already-resolved`. Decisão gravada ao mesmo tempo por outra parte → **409** \
-                    `concurrent-update`.""")
+                    `concurrent-update`.
+
+                    O analista é identificado pelo token (`sub`) e gravado na trilha de auditoria. \
+                    Escopo exigido: `transactions:review`.""")
     @ApiResponse(responseCode = "200", description = "Transação decidida",
             content = @Content(schema = @Schema(implementation = TransactionResponseDTO.class)))
     @ApiResponse(responseCode = "400", description = "Decisão ausente ou inválida",
@@ -146,13 +161,62 @@ public class TransactionController {
     public TransactionResponseDTO review(
             @Parameter(description = "Id da transação em análise", example = "492bc5a8-4991-49a7-8008-7d5090ad1805")
             @PathVariable UUID id,
-            @Valid @RequestBody ReviewRequestDTO request) {
-        return service.review(id, request.decision().toStatus());
+            @Valid @RequestBody ReviewRequestDTO request,
+            @Parameter(hidden = true) Authentication analyst) {
+        // getName() é o "sub" do token: quem decidiu fica gravado na trilha de auditoria
+        return service.review(id, request.decision().toStatus(), analyst.getName());
+    }
+
+    /** Lista transações por status, paginadas, das mais antigas para as mais novas. */
+    @Operation(summary = "Lista transações por status (fila do analista)",
+            description = """
+                    Com `status=UNDER_ANALYSIS`, é a **fila de revisão manual**: as transações que esperam há mais \
+                    tempo vêm primeiro. Paginada: `page` a partir de 0 e `size` de 1 a 100 (padrão 20).
+
+                    Escopo exigido: `transactions:read`.""")
+    @ApiResponse(responseCode = "200", description = "Página de transações")
+    @ApiResponse(responseCode = "400", description = "Status ausente ou inválido, ou paginação fora dos limites",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @GetMapping
+    public PageResponseDTO<TransactionResponseDTO> findByStatus(
+            @Parameter(description = "Status das transações", example = "UNDER_ANALYSIS")
+            @RequestParam(name = "status") TransactionStatus status,
+            @Parameter(description = "Página, a partir de 0", example = "0")
+            @RequestParam(name = "page", defaultValue = "0")
+            @Min(value = 0, message = "page deve ser 0 ou maior") int page,
+            @Parameter(description = "Itens por página (1 a 100)", example = "20")
+            @RequestParam(name = "size", defaultValue = "20")
+            @Min(value = 1, message = "size deve estar entre 1 e 100")
+            @Max(value = MAX_PAGE_SIZE, message = "size deve estar entre 1 e 100") int size) {
+        return service.findByStatus(status, page, size);
+    }
+
+    /** Trilha de auditoria: cada decisão tomada sobre a transação, em ordem cronológica. */
+    @Operation(summary = "Trilha de auditoria de uma transação",
+            description = """
+                    Todas as decisões tomadas sobre a transação, em ordem cronológica: regras duras, IA, fallback \
+                    da IA e revisão manual. Cada item traz a fonte, o status resultante e os códigos de motivo; a \
+                    nota e o nível de risco aparecem nas decisões da IA, e `decidedBy` (o analista) nas revisões \
+                    manuais.
+
+                    Escopo exigido: `transactions:audit`.""")
+    @ApiResponse(responseCode = "200", description = "Trilha de auditoria",
+            content = @Content(array = @ArraySchema(schema = @Schema(implementation = AuditEntryDTO.class))))
+    @ApiResponse(responseCode = "400", description = "O id não é um UUID",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "404", description = "Transação inexistente",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))
+    @GetMapping("/{id}/audit")
+    public List<AuditEntryDTO> auditTrail(
+            @Parameter(description = "Id da transação", example = "7b0ad6d4-a3cd-4f51-b400-64f4e9e8962d")
+            @PathVariable UUID id) {
+        return service.auditTrail(id);
     }
 
     /** Consulta o estado atual de uma transação. {@code 404} se não existir. */
     @Operation(summary = "Consulta uma transação",
-            description = "Devolve o estado atual, incluindo a nota de risco (`riskScore`) quando a IA pontuou.")
+            description = "Devolve o estado atual, incluindo a nota de risco (`riskScore`) quando a IA pontuou. "
+                    + "Escopo exigido: `transactions:read`.")
     @ApiResponse(responseCode = "200", description = "Transação encontrada")
     @ApiResponse(responseCode = "400", description = "O id não é um UUID",
             content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = ProblemDetail.class)))

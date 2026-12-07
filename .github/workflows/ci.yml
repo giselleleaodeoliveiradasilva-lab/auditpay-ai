@@ -69,24 +69,47 @@ jobs:
           set -euo pipefail
           BASE=http://localhost:8080
           expect() { grep -q -- "$2" <<< "$1" || { echo "esperado '$2' em: $1"; exit 1; }; }
+          # Tokens gerados pelo próprio script de desenvolvimento (mesma chave padrão do docker-compose.yml)
+          SYSTEM=$(scripts/dev-token.sh sistema-pagamentos "transactions:write")
+          ANALYST=$(scripts/dev-token.sh analista-ci "transactions:read transactions:review transactions:audit")
+          METRICS=$(scripts/dev-token.sh prometheus "metrics:read")
           post() {
-            curl -fsS -X POST "$BASE/api/v1/transactions" -H 'Content-Type: application/json' \
+            curl -fsS -X POST "$BASE/api/v1/transactions" -H "Authorization: Bearer $SYSTEM" \
+              -H 'Content-Type: application/json' \
               -d "{\"payerId\":\"$(uuidgen)\",\"payeeId\":\"$(uuidgen)\",\"amount\":$1,\"transactionType\":\"PIX\"}"
           }
 
           expect "$(curl -fsS "$BASE/actuator/health")" '"status":"UP"'
+
+          # Sem token: 401 em RFC 7807; token sem o escopo: 403
+          expect "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/transactions")" '^401$'
+          expect "$(curl -sS "$BASE/api/v1/transactions?status=UNDER_ANALYSIS")" 'urn:auditpay:problem:unauthorized'
+          expect "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SYSTEM" \
+            "$BASE/api/v1/transactions?status=UNDER_ANALYSIS")" '^403$'
+
           expect "$(post 200.00)" '"status":"APPROVED"'
           expect "$(post 60000.00)" '"status":"REJECTED"'
 
           GREY=$(post 7500.00); echo "$GREY"
           expect "$GREY" '"status":"UNDER_ANALYSIS"'
           ID=$(sed -E 's/.*"id":"([^"]+)".*/\1/' <<< "$GREY")
-          expect "$(curl -fsS -X POST "$BASE/api/v1/transactions/$ID/review" \
-            -H 'Content-Type: application/json' -d '{"decision":"APPROVED"}')" '"status":"APPROVED"'
 
-          METRICS=$(curl -fsS "$BASE/actuator/prometheus" | grep '^auditpay_decisions_total'); echo "$METRICS"
-          expect "$METRICS" 'source="manual_review",status="approved"'
-          echo "Fumaça OK: imagem + PostgreSQL + migrations + API + métricas"
+          # Fila do analista, revisão e trilha de auditoria com o analista identificado pelo token
+          QUEUE=$(curl -fsS -H "Authorization: Bearer $ANALYST" "$BASE/api/v1/transactions?status=UNDER_ANALYSIS")
+          echo "$QUEUE"
+          expect "$QUEUE" "\"id\":\"$ID\""
+          expect "$(curl -fsS -X POST "$BASE/api/v1/transactions/$ID/review" -H "Authorization: Bearer $ANALYST" \
+            -H 'Content-Type: application/json' -d '{"decision":"APPROVED"}')" '"status":"APPROVED"'
+          AUDIT=$(curl -fsS -H "Authorization: Bearer $ANALYST" "$BASE/api/v1/transactions/$ID/audit"); echo "$AUDIT"
+          expect "$AUDIT" '"source":"MANUAL_REVIEW"'
+          expect "$AUDIT" '"decidedBy":"analista-ci"'
+
+          # Métricas exigem metrics:read
+          expect "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/actuator/prometheus")" '^401$'
+          SCRAPE=$(curl -fsS -H "Authorization: Bearer $METRICS" "$BASE/actuator/prometheus" | grep '^auditpay_decisions_total')
+          echo "$SCRAPE"
+          expect "$SCRAPE" 'source="manual_review",status="approved"'
+          echo "Fumaça OK: imagem + PostgreSQL + migrations + autenticação + fila + auditoria + métricas"
 
       - name: Logs em caso de falha
         if: failure()

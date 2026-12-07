@@ -48,6 +48,7 @@ O processamento acontece em **três fases**, e a chamada à IA fica **fora de qu
 | **Privacidade** | A IA recebe só tipo, valor, hora (UTC) e agregados de 24h do pagador. **Nenhum identificador** de pagador ou recebedor sai do sistema. |
 | **Prompt injection** | Prompt de sistema fixo; dados enviados como JSON delimitado, com instrução explícita para não obedecer ao conteúdo. A saída é estruturada e validada: nota de 0 a 100 e motivos de uma **lista fechada** de códigos. |
 | **Rejeição é resultado, não erro** | Uma transação rejeitada por regra devolve **201 Created** e fica persistida para auditoria. |
+| **Autenticação** | OAuth2 Resource Server com tokens JWT e **um escopo por operação**: quem submete não decide, quem decide não precisa submeter. O analista que revisou é o `sub` do token, gravado na trilha de auditoria. 401/403 também em RFC 7807. |
 | **Idempotência** | `Idempotency-Key` com a chave como chave primária no banco: requisições simultâneas com a mesma chave geram **uma única** transação. Mesma chave com payload diferente → 422. |
 | **Concorrência** | `@Version` (lock otimista) em toda decisão posterior ao registro: regras, IA e analista não se sobrescrevem. |
 | **Auditoria** | Trilha append-only de cada decisão (regras, IA, fallback, revisão manual), só com códigos e números. |
@@ -57,7 +58,7 @@ O processamento acontece em **três fases**, e a chamada à IA fica **fora de qu
 
 ## Stack
 
-Java 21 · Spring Boot 3.5 (Web, Data JPA, Validation, Actuator) · Spring AI 1.0 (`ChatClient`, Anthropic) ·
+Java 21 · Spring Boot 3.5 (Web, Data JPA, Validation, Security, Actuator) · Spring AI 1.0 (`ChatClient`, Anthropic) ·
 Flyway · H2 (desenvolvimento) / PostgreSQL 17 (produção) · Micrometer + Prometheus · springdoc-openapi
 (Swagger UI) · Docker e Docker Compose · JUnit 5, Mockito, AssertJ, MockMvc, Testcontainers.
 
@@ -71,14 +72,45 @@ mvnw.cmd spring-boot:run        # Windows (cmd/PowerShell)
 ```
 
 A aplicação sobe em `http://localhost:8080` com H2 em memória e **IA desligada**: a zona cinzenta fica para análise
-humana. Não é preciso nenhuma chave.
+humana. Não é preciso nenhuma chave de IA.
+
+### Tokens de acesso
+
+Toda a API exige um token JWT (`Authorization: Bearer <token>`); só o health check e a documentação são abertos.
+Localmente, a aplicação aceita tokens HS256 assinados com uma chave de desenvolvimento, e dois scripts os geram:
+
+```bash
+TOKEN=$(scripts/dev-token.sh)                                   # Linux, macOS, Git Bash
+```
+
+```powershell
+$TOKEN = .\scripts\dev-token.ps1                                # Windows (PowerShell)
+```
+
+Sem argumentos, o token traz todos os escopos e vale 1 hora. Para simular papéis diferentes, informe o usuário
+(`sub`) e os escopos:
+
+```bash
+scripts/dev-token.sh analista-maria "transactions:read transactions:review transactions:audit"
+```
+
+| Escopo | Permite | Quem usaria |
+|---|---|---|
+| `transactions:write` | `POST /api/v1/transactions` | Sistema de pagamentos |
+| `transactions:read` | Consultar uma transação e listar a fila | Analistas, atendimento |
+| `transactions:review` | `POST /{id}/review` | Analistas |
+| `transactions:audit` | `GET /{id}/audit` | Auditoria e compliance |
+| `metrics:read` | `/actuator/*` (exceto health) | Prometheus |
+
+> A chave de desenvolvimento está no repositório, então é **pública**: só serve para rodar localmente. Em produção,
+> a aplicação não tem chave padrão (veja [Produção](#produção-postgresql)).
 
 | Recurso | Endereço |
 |---|---|
-| Swagger UI | http://localhost:8080/swagger-ui.html |
+| Swagger UI (botão **Authorize** para colar o token) | http://localhost:8080/swagger-ui.html |
 | Especificação OpenAPI | http://localhost:8080/v3/api-docs |
 | Health check | http://localhost:8080/actuator/health |
-| Métricas (Prometheus) | http://localhost:8080/actuator/prometheus |
+| Métricas (Prometheus, escopo `metrics:read`) | http://localhost:8080/actuator/prometheus |
 
 ### Com Docker Compose (aplicação + PostgreSQL)
 
@@ -92,15 +124,18 @@ docker compose down -v             # derruba e apaga o volume do banco
 Sobe a aplicação no perfil `prod` contra um PostgreSQL 17, com as migrations aplicadas pelo Flyway na subida.
 A imagem é construída em duas etapas (build com o Maven Wrapper; runtime só com JRE), roda com usuário sem
 privilégios e usa as camadas do Spring Boot para builds incrementais. As senhas do arquivo são só para uso
-local; para trocá-las ou ligar a IA, crie um `.env` (ignorado pelo git) com `POSTGRES_PASSWORD`,
+local, assim como a chave dos tokens (a mesma de desenvolvimento, então os scripts funcionam sem ajuste). Para
+trocá-las ou ligar a IA, crie um `.env` (ignorado pelo git) com `POSTGRES_PASSWORD`, `AUDITPAY_JWT_SECRET`,
 `AUDITPAY_AI_PROVIDER=anthropic` e `ANTHROPIC_API_KEY`.
 
 ### Coleção do Postman
 
 [`postman/auditpay-ai.postman_collection.json`](postman/auditpay-ai.postman_collection.json): no Postman,
 **Import** → selecione o arquivo → **Run collection**. Cobre aprovação, zona cinzenta, rejeição, idempotência,
-consulta, 404, validação e revisão manual, com testes automáticos em cada requisição. Pode ser executada várias
-vezes seguidas: cada execução usa um pagador e uma `Idempotency-Key` novos.
+consulta, 404, validação, fila do analista, revisão manual, trilha de auditoria e segurança (401/403), com testes
+automáticos em cada requisição. A coleção gera sozinha os tokens de desenvolvimento; se você trocou
+`AUDITPAY_JWT_SECRET`, atualize a variável `jwtSecret`. Pode ser executada várias vezes seguidas: cada execução
+usa um pagador e uma `Idempotency-Key` novos.
 
 ### Ligando a IA
 
@@ -119,21 +154,31 @@ propriedades `spring.ai.<provedor>.*`.
 ```bash
 export SPRING_PROFILES_ACTIVE=prod
 export DB_URL=jdbc:postgresql://localhost:5432/auditpay DB_USERNAME=... DB_PASSWORD=...
+export JWT_ISSUER_URI=https://login.suaempresa.com/realms/auditpay   # provedor OIDC
 ./mvnw spring-boot:run
 ```
 
-No perfil `prod`, o Swagger fica desligado por padrão (`API_DOCS_ENABLED=true` para ligar).
+No perfil `prod`:
+- **Tokens:** vêm de um provedor OIDC (Keycloak, Auth0, Entra ID...) em `JWT_ISSUER_URI`. As chaves públicas são
+  obtidas do próprio provedor e o `iss` do token é conferido. Os escopos acima precisam estar no claim `scope`.
+  Sem `JWT_ISSUER_URI` nem `AUDITPAY_JWT_SECRET`, **a aplicação não sobe**.
+- **Swagger:** desligado por padrão (`API_DOCS_ENABLED=true` para ligar).
 
 ## API
 
-| Método | Rota | Descrição |
-|---|---|---|
-| `POST` | `/api/v1/transactions` | Submete uma transação à análise. Aceita o cabeçalho `Idempotency-Key`. |
-| `GET` | `/api/v1/transactions/{id}` | Consulta o estado atual (inclui `riskScore` quando a IA pontuou). |
-| `POST` | `/api/v1/transactions/{id}/review` | Revisão manual: um analista decide uma transação `UNDER_ANALYSIS`. |
+| Método | Rota | Escopo | Descrição |
+|---|---|---|---|
+| `POST` | `/api/v1/transactions` | `transactions:write` | Submete uma transação à análise. Aceita o cabeçalho `Idempotency-Key`. |
+| `GET` | `/api/v1/transactions/{id}` | `transactions:read` | Consulta o estado atual (inclui `riskScore` quando a IA pontuou). |
+| `GET` | `/api/v1/transactions?status=UNDER_ANALYSIS` | `transactions:read` | **Fila do analista**: por status, mais antigas primeiro, paginada (`page`, `size` de 1 a 100). |
+| `POST` | `/api/v1/transactions/{id}/review` | `transactions:review` | Revisão manual: o analista (o `sub` do token) decide uma transação `UNDER_ANALYSIS`. |
+| `GET` | `/api/v1/transactions/{id}/audit` | `transactions:audit` | **Trilha de auditoria**: cada decisão, em ordem, com fonte, motivos, nota e analista. |
 
 ```bash
+TOKEN=$(scripts/dev-token.sh)
+
 curl -i -X POST http://localhost:8080/api/v1/transactions \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: pedido-2026-0001" \
   -d '{"payerId":"11111111-1111-1111-1111-111111111111",
@@ -151,17 +196,36 @@ Location: http://localhost:8080/api/v1/transactions/492bc5a8-4991-49a7-8008-7d50
 ```
 
 ```bash
+# Fila do analista
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/v1/transactions?status=UNDER_ANALYSIS&size=20"
+
+# Revisão manual
 curl -X POST http://localhost:8080/api/v1/transactions/492bc5a8-4991-49a7-8008-7d5090ad1805/review \
-  -H "Content-Type: application/json" -d '{"decision":"APPROVED"}'
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"decision":"APPROVED"}'
+
+# Trilha de auditoria
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/v1/transactions/492bc5a8-4991-49a7-8008-7d5090ad1805/audit
+```
+
+```json
+[{"source":"HARD_RULES","resultingStatus":"UNDER_ANALYSIS","reasons":["AMOUNT_ABOVE_ANALYSIS_THRESHOLD"],
+  "createdAt":"2026-12-06T19:44:47.854277Z"},
+ {"source":"AI_FALLBACK","resultingStatus":"UNDER_ANALYSIS","reasons":["AI_UNAVAILABLE"],
+  "createdAt":"2026-12-06T19:44:47.861029Z"},
+ {"source":"MANUAL_REVIEW","resultingStatus":"APPROVED","reasons":["ANALYST_DECISION"],
+  "decidedBy":"analista-local","createdAt":"2026-12-06T19:52:10.120334Z"}]
 ```
 
 ### Erros (RFC 7807)
 
 | Status | `type` | Quando |
 |---|---|---|
-| 400 | `urn:auditpay:problem:validation-error` | Campo inválido (lista em `errors[]`) |
+| 400 | `urn:auditpay:problem:validation-error` | Campo ou parâmetro inválido (lista em `errors[]`) |
 | 400 | `urn:auditpay:problem:malformed-request` | JSON inválido, campo desconhecido, enum inválido, id que não é UUID |
 | 400 | `urn:auditpay:problem:invalid-idempotency-key` | `Idempotency-Key` fora do formato |
+| 401 | `urn:auditpay:problem:unauthorized` | Sem token, ou token inválido, expirado ou de outro emissor (com `WWW-Authenticate: Bearer`) |
+| 403 | `urn:auditpay:problem:forbidden` | Token válido sem o escopo exigido pela operação |
 | 404 | `urn:auditpay:problem:transaction-not-found` | Transação inexistente |
 | 409 | `urn:auditpay:problem:transaction-already-resolved` | Revisão de uma transação que já foi decidida |
 | 409 | `urn:auditpay:problem:concurrent-update` | Decisão gravada ao mesmo tempo por outra parte |
@@ -177,7 +241,8 @@ curl -X POST http://localhost:8080/api/v1/transactions/492bc5a8-4991-49a7-8008-7
 
 ## Observabilidade
 
-Métricas de negócio em `/actuator/prometheus`, além das padrão do Spring Boot (HTTP, JVM, pool de conexões).
+Métricas de negócio em `/actuator/prometheus` (escopo `metrics:read`), além das padrão do Spring Boot (HTTP, JVM,
+pool de conexões).
 As etiquetas são de baixa cardinalidade e **nunca** levam valores, ids de transação ou de pagador.
 
 | Métrica | Tipo | Etiquetas | O que responde |
@@ -209,8 +274,11 @@ histogram_quantile(0.95, sum by (le) (rate(auditpay_ai_scoring_seconds_bucket[5m
 | `auditpay.ai.timeout` | `10s` | Prazo máximo da chamada à IA (`AUDITPAY_AI_TIMEOUT`) |
 | `auditpay.ai.approve-below` | `30` | Nota abaixo disto: a IA aprova (`0` = a IA nunca aprova sozinha) |
 | `auditpay.ai.reject-at-or-above` | `80` | Nota a partir disto: a IA rejeita |
+| `auditpay.security.jwt.issuer-uri` | vazio | Provedor OIDC dos tokens (`JWT_ISSUER_URI`); tem prioridade sobre a chave HS256 |
+| `auditpay.security.jwt.hmac-secret` | chave de dev (vazio em `prod`) | Chave dos tokens HS256, mínimo 32 bytes (`AUDITPAY_JWT_SECRET`) |
+| `auditpay.security.jwt.issuer` | `auditpay-local` | `iss` exigido nos tokens HS256 (`AUDITPAY_JWT_ISSUER`) |
 
-Valores incoerentes (ex.: limite máximo menor que o limiar) impedem a aplicação de subir.
+Valores incoerentes (ex.: limite máximo menor que o limiar, chave de token curta) impedem a aplicação de subir.
 
 ## Testes
 
@@ -221,7 +289,8 @@ Valores incoerentes (ex.: limite máximo menor que o limiar) impedem a aplicaç�
 Os testes são **determinísticos**: relógio fixo e um fake da porta de pontuação; nenhum teste chama um modelo
 real. Cobrem regras de domínio, o adaptador de IA (prazo, recusa, respostas inválidas, blocos de raciocínio,
 prompt sem dados pessoais), o orquestrador, as métricas, o contrato HTTP e fluxos de ponta a ponta (incluindo
-requisições simultâneas com a mesma `Idempotency-Key`).
+requisições simultâneas com a mesma `Idempotency-Key`). Os testes de ponta a ponta usam **tokens JWT reais**, que
+passam pela mesma validação da aplicação: assinatura, emissor, validade, `sub` e escopo de cada operação.
 
 A suíte de ponta a ponta roda **duas vezes**: em H2 e contra um **PostgreSQL 17 real** via Testcontainers, que
 prova migrations, constraints, precisão de datas e concorrência no banco de produção. Sem Docker na máquina, a
@@ -229,7 +298,8 @@ parte do PostgreSQL é pulada.
 
 O CI roda a cada push e pull request:
 - `./mvnw verify`, exigindo que a suíte do PostgreSQL tenha rodado;
-- o `docker compose` completo, com um teste de fumaça (criação, rejeição, revisão manual e métricas).
+- o `docker compose` completo, com um teste de fumaça usando tokens do `dev-token.sh`: 401/403, criação,
+  rejeição, fila, revisão manual, trilha de auditoria e métricas.
 
 ## Estrutura
 
@@ -244,20 +314,24 @@ src/main/java/br/com/auditpay
 ├── infrastructure/
 │   ├── ai/            Adaptador Spring AI e adaptador desligado
 │   ├── config/        Propriedades, Clock, OpenAPI
-│   └── metrics/       Métricas de negócio (Micrometer)
+│   ├── metrics/       Métricas de negócio (Micrometer)
+│   └── security/      Tokens JWT, escopos e respostas 401/403
 ├── repository/        Spring Data JPA
 ├── dto/               Contratos de entrada e saída
 └── exception/         Tratamento global RFC 7807
-src/main/resources/db/migration   Flyway (V1 a V3)
+src/main/resources/db/migration   Flyway (V1 a V4)
 postman/                          Coleção do Postman
+scripts/                          Geração de tokens de desenvolvimento
 Dockerfile, docker-compose.yml    Imagem e ambiente local com PostgreSQL
 ```
 
 ## Limitações conhecidas e próximos passos
 
-- **Sem autenticação**: a API é aberta, inclusive a revisão manual, que não registra quem decidiu. Em produção,
-  exigiria autenticação e o analista na trilha de auditoria.
-- **Actuator na mesma porta**: `/actuator/prometheus` e `/actuator/metrics` ficam abertos junto com a API. Em
-  produção, deveriam ir para uma porta de gerenciamento interna (`management.server.port`) ou exigir
-  autenticação.
+- **Autorização por escopo, não por dado**: qualquer analista com `transactions:review` decide qualquer
+  transação, inclusive uma que ele mesmo submeteu. Segregação de funções (quem submete não revisa) e regras de
+  alçada por valor ficariam no serviço.
+- **Revogação de tokens**: um token vale até expirar. Em produção, isso depende de tokens curtos emitidos pelo
+  provedor OIDC.
+- **Actuator na mesma porta**: as métricas exigem o escopo `metrics:read`, mas ficam na porta pública. Em produção,
+  o ideal é uma porta de gerenciamento interna (`management.server.port`).
 - **Tracing**: não há rastreamento distribuído (OpenTelemetry); as métricas e os logs são a observabilidade atual.

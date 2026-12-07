@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "AuditPay AI",
-    "description": "Fluxos principais da API do AuditPay AI: motor de análise de risco de transações.\n\n**Como usar:** suba a aplicação (`./mvnw spring-boot:run`) e rode a coleção inteira pelo *Runner* ou cada requisição na ordem. A primeira requisição gera um `payerId` novo a cada execução, então a coleção pode ser rodada várias vezes sem esbarrar no limite acumulado de 24h.\n\nOs resultados esperados assumem a **IA desligada** (padrão): a zona cinzenta permanece em `UNDER_ANALYSIS` para análise humana.\n\nDocumentação interativa: `{{baseUrl}}/swagger-ui.html`.",
+    "description": "Fluxos principais da API do AuditPay AI: motor de análise de risco de transações.\n\n**Como usar:** suba a aplicação (`./mvnw spring-boot:run`) e rode a coleção inteira pelo *Runner* ou cada requisição na ordem. A primeira requisição gera um `payerId` novo a cada execução, então a coleção pode ser rodada várias vezes sem esbarrar no limite acumulado de 24h.\n\nOs resultados esperados assumem a **IA desligada** (padrão): a zona cinzenta permanece em `UNDER_ANALYSIS` para análise humana.\n\nDocumentação interativa: `{{baseUrl}}/swagger-ui.html`.\n\n**Autenticação:** a coleção gera sozinha tokens JWT de desenvolvimento (script de pré-requisição da coleção) com a chave padrão da aplicação local (`jwtSecret`) e o analista `analystId`. Se você trocou `AUDITPAY_JWT_SECRET`, atualize `jwtSecret`.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -37,6 +37,31 @@
     },
     {
       "key": "idempotentTransactionId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "jwtSecret",
+      "value": "dev-only-insecure-secret-change-me-0123456789",
+      "type": "string"
+    },
+    {
+      "key": "jwtIssuer",
+      "value": "auditpay-local",
+      "type": "string"
+    },
+    {
+      "key": "analystId",
+      "value": "analista-postman",
+      "type": "string"
+    },
+    {
+      "key": "token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "readOnlyToken",
       "value": "",
       "type": "string"
     }
@@ -590,8 +615,103 @@
       ]
     },
     {
-      "name": "05 - Revisão manual",
+      "name": "05 - Fila do analista e revisão manual",
       "item": [
+        {
+          "name": "05.0a - Fila: total de transações em análise",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const page = pm.response.json();",
+                  "pm.test('formato de página estável', () => {",
+                  "  pm.expect(page).to.have.all.keys('content', 'page', 'size', 'totalElements', 'totalPages');",
+                  "});",
+                  "pm.test('só transações em análise', () => {",
+                  "  page.content.forEach(t => pm.expect(t.status).to.eql('UNDER_ANALYSIS'));",
+                  "});",
+                  "pm.collectionVariables.set('lastQueuePage', Math.max(page.totalElements - 1, 0));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions?status=UNDER_ANALYSIS&size=1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "UNDER_ANALYSIS"
+                },
+                {
+                  "key": "size",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "Fila do analista: `status=UNDER_ANALYSIS`, mais antigas primeiro. Com `size=1`, o total de itens diz qual é a última página."
+          }
+        },
+        {
+          "name": "05.0b - Fila: a transação mais recente está no fim",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('a transação em análise criada em 01.2 está na fila', () => {",
+                  "  pm.expect(pm.response.json().content[0].id).to.eql(pm.collectionVariables.get('underAnalysisId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions?status=UNDER_ANALYSIS&size=1&page={{lastQueuePage}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "UNDER_ANALYSIS"
+                },
+                {
+                  "key": "size",
+                  "value": "1"
+                },
+                {
+                  "key": "page",
+                  "value": "{{lastQueuePage}}"
+                }
+              ]
+            },
+            "description": "Última página da fila (`page={{lastQueuePage}}`, `size=1`): como a ordem é das mais antigas para as mais novas, é a transação da zona cinzenta criada em 01.2."
+          }
+        },
         {
           "name": "05.1 - Analista aprova a transação em análise",
           "event": [
@@ -695,6 +815,193 @@
           }
         }
       ]
+    },
+    {
+      "name": "06 - Trilha de auditoria",
+      "item": [
+        {
+          "name": "06.1 - Trilha da transação revisada",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const trail = pm.response.json();",
+                  "pm.test('começa pelas regras duras e termina na revisão manual', () => {",
+                  "  pm.expect(trail[0].source).to.eql('HARD_RULES');",
+                  "  pm.expect(trail[trail.length - 1].source).to.eql('MANUAL_REVIEW');",
+                  "  pm.expect(trail[trail.length - 1].resultingStatus).to.eql('APPROVED');",
+                  "});",
+                  "pm.test('o analista é o sub do token', () => {",
+                  "  pm.expect(trail[trail.length - 1].decidedBy).to.eql(pm.collectionVariables.get('analystId'));",
+                  "  pm.expect(trail[0]).to.not.have.property('decidedBy');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions/{{underAnalysisId}}/audit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions",
+                "{{underAnalysisId}}",
+                "audit"
+              ]
+            },
+            "description": "Todas as decisões sobre a transação revisada em 05.1, em ordem: regras duras, IA (ou o fallback, com a IA desligada) e a revisão manual, com o analista (`decidedBy`) vindo do token."
+          }
+        }
+      ]
+    },
+    {
+      "name": "07 - Segurança",
+      "item": [
+        {
+          "name": "07.1 - Sem token (401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401 Unauthorized', () => pm.response.to.have.status(401));",
+                  "pm.test('WWW-Authenticate: Bearer', () => pm.expect(pm.response.headers.get('WWW-Authenticate')).to.include('Bearer'));",
+                  "pm.test('Content-Type é application/problem+json (RFC 7807)', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});",
+                  "pm.test('type unauthorized', () => pm.expect(pm.response.json().type).to.eql('urn:auditpay:problem:unauthorized'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions/{{underAnalysisId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions",
+                "{{underAnalysisId}}"
+              ]
+            },
+            "description": "Sem o cabeçalho `Authorization`: **401** em RFC 7807, com `WWW-Authenticate: Bearer`.",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "07.2 - Token sem o escopo de revisão (403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('403 Forbidden', () => pm.response.to.have.status(403));",
+                  "pm.test('Content-Type é application/problem+json (RFC 7807)', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});",
+                  "pm.test('type forbidden', () => pm.expect(pm.response.json().type).to.eql('urn:auditpay:problem:forbidden'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/transactions/{{underAnalysisId}}/review",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "transactions",
+                "{{underAnalysisId}}",
+                "review"
+              ]
+            },
+            "description": "Token só com `transactions:read` tentando decidir uma transação: **403** `forbidden`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"REJECTED\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{readOnlyToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Gera os tokens JWT HS256 de desenvolvimento a cada requisição (mesma chave e emissor da aplicação local).",
+          "// Em produção, troque {{token}} por um token emitido pelo seu provedor OIDC e apague este script.",
+          "const CryptoJS = require('crypto-js');",
+          "const b64url = (words) => CryptoJS.enc.Base64.stringify(words)",
+          "    .replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+          "const json = (obj) => b64url(CryptoJS.enc.Utf8.parse(JSON.stringify(obj)));",
+          "function mint(sub, scope) {",
+          "    const now = Math.floor(Date.now() / 1000);",
+          "    const unsigned = json({ alg: 'HS256', typ: 'JWT' }) + '.' + json({",
+          "        sub: sub, iss: pm.collectionVariables.get('jwtIssuer'), scope: scope, iat: now, exp: now + 3600",
+          "    });",
+          "    return unsigned + '.' + b64url(CryptoJS.HmacSHA256(unsigned, pm.collectionVariables.get('jwtSecret')));",
+          "}",
+          "pm.collectionVariables.set('token', mint(pm.collectionVariables.get('analystId'),",
+          "    'transactions:write transactions:read transactions:review transactions:audit metrics:read'));",
+          "pm.collectionVariables.set('readOnlyToken', mint('consulta-postman', 'transactions:read'));"
+        ]
+      }
     }
   ]
 }

@@ -26,7 +26,11 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import br.com.auditpay.support.TestJwts;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -38,6 +42,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.endsWith;
+import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -68,6 +75,8 @@ class TransactionIntegrationTest {
     }
 
     @Autowired
+    private WebApplicationContext context;
+    /** Toda requisição leva um token real com todos os escopos (ver {@link #authenticatedMockMvc()}). */
     private MockMvc mockMvc;
     @Autowired
     private TransactionRepository transactions;
@@ -79,6 +88,19 @@ class TransactionIntegrationTest {
     private FakeRiskScoringPort ai;
     @Autowired
     private MeterRegistry meters;
+
+    /**
+     * MockMvc com a cadeia de segurança real e um token HS256 de verdade em toda requisição: os fluxos de ponta
+     * a ponta passam pela validação do token, não por um usuário simulado.
+     */
+    @BeforeEach
+    void authenticatedMockMvc() {
+        mockMvc = MockMvcBuilders.webAppContextSetup(context)
+                .apply(springSecurity())
+                .defaultRequest(get("/").header(HttpHeaders.AUTHORIZATION,
+                        "Bearer " + TestJwts.token(TestJwts.ANALYST, TestJwts.ALL_SCOPES)))
+                .build();
+    }
 
     @BeforeEach
     void cleanDatabase() {
@@ -330,6 +352,53 @@ class TransactionIntegrationTest {
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.type").value("urn:auditpay:problem:transaction-already-resolved"));
         assertThat(transactions.findById(id).orElseThrow().getStatus()).isEqualTo(TransactionStatus.APPROVED);
+    }
+
+    @Test
+    @DisplayName("fila do analista: só UNDER_ANALYSIS, mais antigas primeiro, paginada; some depois da revisão")
+    void analystQueue() throws Exception {
+        create("100.00"); // aprovada pelas regras: fora da fila
+        UUID first = idOf(create("6000.00"));
+        UUID second = idOf(create("7000.00"));
+        UUID third = idOf(create("8000.00"));
+
+        mockMvc.perform(get(URL).param("status", "UNDER_ANALYSIS").param("size", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].id", contains(first.toString(), second.toString())))
+                .andExpect(jsonPath("$.totalElements").value(3))
+                .andExpect(jsonPath("$.totalPages").value(2));
+        mockMvc.perform(get(URL).param("status", "UNDER_ANALYSIS").param("size", "2").param("page", "1"))
+                .andExpect(jsonPath("$.content[*].id", contains(third.toString())));
+
+        mockMvc.perform(post(URL + "/" + first + "/review").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"decision\":\"REJECTED\"}")).andExpect(status().isOk());
+
+        mockMvc.perform(get(URL).param("status", "UNDER_ANALYSIS"))
+                .andExpect(jsonPath("$.content[*].id", contains(second.toString(), third.toString())));
+    }
+
+    @Test
+    @DisplayName("trilha de auditoria: regras, IA e analista (o sub do token), em ordem; 404 para id inexistente")
+    void auditTrailEndToEnd() throws Exception {
+        ai.willScore(55, RiskLevel.MEDIUM, RiskReason.HIGH_AMOUNT, RiskReason.UNUSUAL_HOUR);
+        UUID id = idOf(create("6000.00")); // nota 55: continua em análise
+
+        mockMvc.perform(post(URL + "/" + id + "/review").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"decision\":\"APPROVED\"}")).andExpect(status().isOk());
+
+        mockMvc.perform(get(URL + "/" + id + "/audit"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[*].source", contains("HARD_RULES", "AI", "MANUAL_REVIEW")))
+                .andExpect(jsonPath("$[*].resultingStatus", contains("UNDER_ANALYSIS", "UNDER_ANALYSIS", "APPROVED")))
+                .andExpect(jsonPath("$[1].riskScore").value(55.0))
+                .andExpect(jsonPath("$[1].riskLevel").value("MEDIUM"))
+                .andExpect(jsonPath("$[1].reasons", contains("HIGH_AMOUNT", "UNUSUAL_HOUR")))
+                .andExpect(jsonPath("$[2].decidedBy").value(TestJwts.ANALYST))
+                .andExpect(jsonPath("$[0].decidedBy").doesNotExist())
+                .andExpect(jsonPath("$[2].createdAt", endsWith("Z")));
+
+        mockMvc.perform(get(URL + "/" + UUID.randomUUID() + "/audit"))
+                .andExpect(status().isNotFound());
     }
 
     @Test

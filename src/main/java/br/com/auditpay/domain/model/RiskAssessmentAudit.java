@@ -55,6 +55,10 @@ public class RiskAssessmentAudit {
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
+    /** Quem decidiu: o {@code sub} do token do analista. Só nas revisões manuais. */
+    @Column(name = "decided_by", updatable = false, length = MAX_DECIDED_BY_LENGTH)
+    private String decidedBy;
+
     protected RiskAssessmentAudit() {
     }
 
@@ -92,10 +96,24 @@ public class RiskAssessmentAudit {
     /** Código de motivo registrado para decisões de analistas. */
     public static final String REASON_ANALYST_DECISION = "ANALYST_DECISION";
 
-    /** Decisão de um analista humano. */
-    public static RiskAssessmentAudit manualReview(UUID transactionId, TransactionStatus status, LocalDateTime at) {
-        return new RiskAssessmentAudit(transactionId, DecisionSource.MANUAL_REVIEW, status, null, null,
-                REASON_ANALYST_DECISION, at);
+    /** Tamanho máximo do identificador do analista (coluna {@code decided_by}). */
+    public static final int MAX_DECIDED_BY_LENGTH = 255;
+
+    /**
+     * Decisão de um analista humano, sempre com a identificação de quem decidiu.
+     *
+     * @throws IllegalArgumentException se {@code analystId} for vazio ou longo demais
+     */
+    public static RiskAssessmentAudit manualReview(UUID transactionId, TransactionStatus status, String analystId,
+                                                   LocalDateTime at) {
+        if (analystId == null || analystId.isBlank() || analystId.length() > MAX_DECIDED_BY_LENGTH) {
+            throw new IllegalArgumentException("A manual review must identify the analyst (1 to "
+                    + MAX_DECIDED_BY_LENGTH + " characters)");
+        }
+        RiskAssessmentAudit audit = new RiskAssessmentAudit(transactionId, DecisionSource.MANUAL_REVIEW, status,
+                null, null, REASON_ANALYST_DECISION, at);
+        audit.decidedBy = analystId;
+        return audit;
     }
 
     public UUID getId() {
@@ -128,5 +146,9 @@ public class RiskAssessmentAudit {
 
     public LocalDateTime getCreatedAt() {
         return createdAt;
+    }
+
+    public String getDecidedBy() {
+        return decidedBy;
     }
 }

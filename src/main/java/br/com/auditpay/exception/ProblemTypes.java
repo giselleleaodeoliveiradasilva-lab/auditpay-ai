@@ -25,4 +25,6 @@ public final class ProblemTypes {
     public static final URI INVALID_IDEMPOTENCY_KEY = URI.create("urn:auditpay:problem:invalid-idempotency-key");
     public static final URI DATA_CONFLICT = URI.create("urn:auditpay:problem:data-conflict");
     public static final URI TRANSACTION_ALREADY_RESOLVED = URI.create("urn:auditpay:problem:transaction-already-resolved");
+    public static final URI UNAUTHORIZED = URI.create("urn:auditpay:problem:unauthorized");
+    public static final URI FORBIDDEN = URI.create("urn:auditpay:problem:forbidden");
 }

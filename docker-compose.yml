@@ -36,6 +36,9 @@ services:
       DB_PASSWORD: ${POSTGRES_PASSWORD:-auditpay-local}
       # Ambiente de demonstração: documentação ligada (em produção real ela fica desligada por padrão)
       API_DOCS_ENABLED: "true"
+      # Tokens HS256 com a chave de desenvolvimento (pública: só para uso local). Gere com scripts/dev-token.sh
+      # ou scripts/dev-token.ps1; para trocar a chave, defina AUDITPAY_JWT_SECRET no .env.
+      AUDITPAY_JWT_SECRET: ${AUDITPAY_JWT_SECRET:-dev-only-insecure-secret-change-me-0123456789}
       # IA desligada por padrão: a zona cinzenta fica para análise humana
       AUDITPAY_AI_PROVIDER: ${AUDITPAY_AI_PROVIDER:-none}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

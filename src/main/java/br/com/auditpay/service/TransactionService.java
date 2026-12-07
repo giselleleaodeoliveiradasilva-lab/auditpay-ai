@@ -13,6 +13,8 @@ import br.com.auditpay.domain.port.RiskScoringUnavailableException;
 import br.com.auditpay.domain.rules.AiDecisionPolicy;
 import br.com.auditpay.domain.rules.HardRuleEngine;
 import br.com.auditpay.domain.rules.RiskDecision;
+import br.com.auditpay.dto.AuditEntryDTO;
+import br.com.auditpay.dto.PageResponseDTO;
 import br.com.auditpay.dto.TransactionRequestDTO;
 import br.com.auditpay.dto.TransactionResponseDTO;
 import br.com.auditpay.exception.IdempotencyKeyConflictException;
@@ -28,6 +30,8 @@ import br.com.auditpay.repository.TransactionRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
@@ -42,6 +46,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -151,15 +156,40 @@ public class TransactionService {
     }
 
     /**
+     * Transações em um status, das mais antigas para as mais novas: com {@code UNDER_ANALYSIS}, é a fila do
+     * analista (quem espera há mais tempo vem primeiro). O id desempata, para a paginação ser estável.
+     */
+    public PageResponseDTO<TransactionResponseDTO> findByStatus(TransactionStatus status, int page, int size) {
+        PageRequest pageRequest = PageRequest.of(page, size, Sort.by("createdAt", "id").ascending());
+        return Objects.requireNonNull(readTx.execute(tx ->
+                PageResponseDTO.from(transactions.findByStatus(status, pageRequest), TransactionResponseDTO::from)));
+    }
+
+    /**
+     * Trilha de auditoria de uma transação, em ordem cronológica.
+     *
+     * @throws TransactionNotFoundException se o id não existir
+     */
+    public List<AuditEntryDTO> auditTrail(UUID id) {
+        return Objects.requireNonNull(readTx.execute(tx -> {
+            if (!transactions.existsById(id)) {
+                throw new TransactionNotFoundException(id);
+            }
+            return audits.findByTransactionIdOrderByCreatedAtAsc(id).stream().map(AuditEntryDTO::from).toList();
+        }));
+    }
+
+    /**
      * Decisão de um analista humano sobre uma transação em análise.
      * <p>
      * O {@code saveAndFlush} força a checagem do {@code @Version} aqui dentro: se a IA (ou outro analista)
      * gravou uma decisão no meio do caminho, sobe {@code OptimisticLockingFailureException} (HTTP 409).
      *
+     * @param analystId quem decidiu (o {@code sub} do token), gravado na trilha de auditoria
      * @throws TransactionNotFoundException        se o id não existir
      * @throws TransactionAlreadyResolvedException se a transação não estiver mais em análise
      */
-    public TransactionResponseDTO review(UUID id, TransactionStatus decision) {
+    public TransactionResponseDTO review(UUID id, TransactionStatus decision, String analystId) {
         return Objects.requireNonNull(writeTx.execute(status -> {
             Transaction transaction = transactions.findById(id)
                     .orElseThrow(() -> new TransactionNotFoundException(id));
@@ -168,7 +198,7 @@ public class TransactionService {
             }
             transaction.resolveManually(decision);
             Transaction saved = transactions.saveAndFlush(transaction);
-            audits.save(RiskAssessmentAudit.manualReview(id, decision, now()));
+            audits.save(RiskAssessmentAudit.manualReview(id, decision, analystId, now()));
             metrics.decisionRecorded(DecisionSource.MANUAL_REVIEW, decision);
 
             log.info("Transaction resolved by manual review: id={}, status={}", id, decision);

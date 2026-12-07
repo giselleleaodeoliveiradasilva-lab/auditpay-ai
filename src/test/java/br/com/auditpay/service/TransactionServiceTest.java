@@ -3,6 +3,7 @@ package br.com.auditpay.service;
 import br.com.auditpay.domain.model.DecisionSource;
 import br.com.auditpay.domain.model.IdempotencyRecord;
 import br.com.auditpay.domain.model.PayerActivity;
+import br.com.auditpay.domain.model.RiskAssessment;
 import br.com.auditpay.domain.model.RiskAssessmentAudit;
 import br.com.auditpay.domain.model.RiskLevel;
 import br.com.auditpay.domain.model.RiskReason;
@@ -43,6 +44,12 @@ import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 
+import br.com.auditpay.dto.AuditEntryDTO;
+import br.com.auditpay.dto.PageResponseDTO;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
@@ -77,6 +84,7 @@ class TransactionServiceTest {
     private static final LocalDateTime NOW = LocalDateTime.of(2026, 10, 20, 3, 0);
     private static final UUID PAYER = UUID.fromString("11111111-1111-1111-1111-111111111111");
     private static final UUID PAYEE = UUID.fromString("22222222-2222-2222-2222-222222222222");
+    private static final String ANALYST = "analista-maria";
 
     @Mock
     private TransactionRepository transactions;
@@ -386,7 +394,7 @@ class TransactionServiceTest {
         void approvesTransactionUnderAnalysis() {
             UUID id = underAnalysis();
 
-            TransactionResponseDTO result = service.review(id, TransactionStatus.APPROVED);
+            TransactionResponseDTO result = service.review(id, TransactionStatus.APPROVED, ANALYST);
 
             assertThat(result.status()).isEqualTo(TransactionStatus.APPROVED);
             assertThat(store.get(id).getStatus()).isEqualTo(TransactionStatus.APPROVED);
@@ -394,6 +402,7 @@ class TransactionServiceTest {
                 assertThat(audit.getDecisionSource()).isEqualTo(DecisionSource.MANUAL_REVIEW);
                 assertThat(audit.getResultingStatus()).isEqualTo(TransactionStatus.APPROVED);
                 assertThat(audit.getReasons()).isEqualTo(RiskAssessmentAudit.REASON_ANALYST_DECISION);
+                assertThat(audit.getDecidedBy()).isEqualTo(ANALYST);
             });
         }
 
@@ -403,7 +412,7 @@ class TransactionServiceTest {
             ai.willScore(55, RiskLevel.MEDIUM, RiskReason.HIGH_VELOCITY);
             UUID id = underAnalysis();
 
-            TransactionResponseDTO result = service.review(id, TransactionStatus.REJECTED);
+            TransactionResponseDTO result = service.review(id, TransactionStatus.REJECTED, ANALYST);
 
             assertThat(result.status()).isEqualTo(TransactionStatus.REJECTED);
             assertThat(result.riskScore()).isEqualTo(55.0);
@@ -414,7 +423,7 @@ class TransactionServiceTest {
         void rejectsAlreadyResolved() {
             UUID id = process("100.00").transaction().id(); // APPROVED pelas regras
 
-            assertThatThrownBy(() -> service.review(id, TransactionStatus.REJECTED))
+            assertThatThrownBy(() -> service.review(id, TransactionStatus.REJECTED, ANALYST))
                     .isInstanceOf(TransactionAlreadyResolvedException.class)
                     .hasMessageContaining("APPROVED");
             assertThat(store.get(id).getStatus()).isEqualTo(TransactionStatus.APPROVED);
@@ -425,7 +434,7 @@ class TransactionServiceTest {
         @Test
         @DisplayName("transação inexistente: 404")
         void rejectsUnknownTransaction() {
-            assertThatThrownBy(() -> service.review(UUID.randomUUID(), TransactionStatus.APPROVED))
+            assertThatThrownBy(() -> service.review(UUID.randomUUID(), TransactionStatus.APPROVED, ANALYST))
                     .isInstanceOf(TransactionNotFoundException.class);
         }
     }
@@ -483,9 +492,64 @@ class TransactionServiceTest {
         @DisplayName("revisão manual é contada como MANUAL_REVIEW")
         void countsManualReview() {
             UUID id = process("6000.00").transaction().id();
-            service.review(id, TransactionStatus.APPROVED);
+            service.review(id, TransactionStatus.APPROVED, ANALYST);
 
             assertThat(decisions("manual_review", "approved")).isEqualTo(1);
+        }
+    }
+
+    @Nested
+    @DisplayName("Fila e trilha de auditoria")
+    class QueueAndAudit {
+
+        @Test
+        @DisplayName("fila: pede ao banco o status, a página e a ordem mais antigas primeiro (id desempata)")
+        void listsByStatusOldestFirst() {
+            Transaction waiting = Transaction.create(PAYER, PAYEE, new BigDecimal("6000.00"), TransactionType.PIX,
+                    TransactionStatus.UNDER_ANALYSIS, NOW);
+            ReflectionTestUtils.setField(waiting, "id", UUID.randomUUID());
+            when(transactions.findByStatus(eq(TransactionStatus.UNDER_ANALYSIS), any(Pageable.class)))
+                    .thenAnswer(invocation -> new PageImpl<>(List.of(waiting), invocation.getArgument(1), 41));
+
+            PageResponseDTO<TransactionResponseDTO> page = service.findByStatus(TransactionStatus.UNDER_ANALYSIS, 2, 20);
+
+            ArgumentCaptor<Pageable> pageable = ArgumentCaptor.forClass(Pageable.class);
+            verify(transactions).findByStatus(eq(TransactionStatus.UNDER_ANALYSIS), pageable.capture());
+            assertThat(pageable.getValue().getPageNumber()).isEqualTo(2);
+            assertThat(pageable.getValue().getPageSize()).isEqualTo(20);
+            assertThat(pageable.getValue().getSort()).isEqualTo(Sort.by("createdAt", "id").ascending());
+            assertThat(page.content()).extracting(TransactionResponseDTO::id).containsExactly(waiting.getId());
+            assertThat(page.totalElements()).isEqualTo(41);
+            assertThat(page.totalPages()).isEqualTo(3);
+        }
+
+        @Test
+        @DisplayName("trilha: converte cada registro em códigos, com o analista só na revisão manual")
+        void mapsAuditTrail() {
+            UUID id = UUID.randomUUID();
+            when(transactions.existsById(id)).thenReturn(true);
+            when(audits.findByTransactionIdOrderByCreatedAtAsc(id)).thenReturn(List.of(
+                    RiskAssessmentAudit.hardRules(id, TransactionStatus.UNDER_ANALYSIS, "AMOUNT_ABOVE_ANALYSIS_THRESHOLD", NOW),
+                    RiskAssessmentAudit.ai(id, TransactionStatus.UNDER_ANALYSIS, new RiskAssessment(55, RiskLevel.MEDIUM,
+                            List.of(RiskReason.HIGH_AMOUNT, RiskReason.UNUSUAL_HOUR)), NOW.plusSeconds(1)),
+                    RiskAssessmentAudit.manualReview(id, TransactionStatus.REJECTED, ANALYST, NOW.plusSeconds(2))));
+
+            List<AuditEntryDTO> trail = service.auditTrail(id);
+
+            assertThat(trail).extracting(AuditEntryDTO::source).containsExactly(
+                    DecisionSource.HARD_RULES, DecisionSource.AI, DecisionSource.MANUAL_REVIEW);
+            assertThat(trail.get(1).reasons()).containsExactly("HIGH_AMOUNT", "UNUSUAL_HOUR");
+            assertThat(trail.get(1).riskScore()).isEqualTo(55.0);
+            assertThat(trail.get(0).decidedBy()).isNull();
+            assertThat(trail.get(2).decidedBy()).isEqualTo(ANALYST);
+            assertThat(trail.get(2).createdAt()).isEqualTo(Instant.parse("2026-10-20T03:00:02Z"));
+        }
+
+        @Test
+        @DisplayName("trilha de transação inexistente: 404")
+        void auditTrailOfUnknownTransaction() {
+            assertThatThrownBy(() -> service.auditTrail(UUID.randomUUID()))
+                    .isInstanceOf(TransactionNotFoundException.class);
         }
     }
 
