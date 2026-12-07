@@ -64,4 +64,25 @@ class ApiDocsIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("swagger-ui")));
     }
+
+    @Test
+    @DisplayName("Swagger UI com o tema do projeto: modo escuro ligado e paleta própria, sem perder a configuração do springdoc")
+    void servesThemedSwaggerUi() throws Exception {
+        mockMvc.perform(get("/swagger-ui/index.html"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_HTML))
+                .andExpect(content().string(containsString("class=\"dark-mode\"")))
+                .andExpect(content().string(containsString("<title>AuditPay AI · API</title>")))
+                .andExpect(content().string(containsString("swagger-initializer.js")));
+
+        mockMvc.perform(get("/swagger-ui/index.css"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith("text/css"))
+                .andExpect(content().string(containsString("--ap-indigo")));
+
+        // O inicializador continua o gerado pelo springdoc (aponta para a configuração da API, não para o exemplo)
+        mockMvc.perform(get("/swagger-ui/swagger-initializer.js"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("/v3/api-docs/swagger-config")));
+    }
 }

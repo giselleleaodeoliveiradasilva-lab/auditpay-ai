@@ -1,0 +1,234 @@
+/*
+ * Tema AuditPay para o Swagger UI: azul-marinho e índigo sobre o modo escuro nativo do Swagger UI 5
+ * (a classe dark-mode vem na index.html). Estes seletores repetem os do modo escuro e vêm depois dele,
+ * então só recolorem; a estrutura da página continua a do Swagger UI.
+ */
+:root {
+    --ap-bg: #0a0f1f;
+    --ap-surface: #10182e;
+    --ap-surface-2: #16203d;
+    --ap-border: #26325c;
+    --ap-text: #e6e9f5;
+    --ap-muted: #a3aed0;
+    --ap-indigo: #818cf8;
+    --ap-indigo-strong: #6366f1;
+    --ap-code-bg: #070b17;
+    --ap-get: #60a5fa;
+    --ap-post: #34d399;
+    --ap-put: #fbbf24;
+    --ap-delete: #f87171;
+    --ap-font: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+}
+
+html { box-sizing: border-box; overflow-y: scroll; }
+*, *:before, *:after { box-sizing: inherit; }
+body { margin: 0; }
+
+html.dark-mode,
+html.dark-mode body,
+html.dark-mode .swagger-ui {
+    background: radial-gradient(1200px 600px at 15% -10%, #1b2152 0%, transparent 60%), var(--ap-bg);
+    background-attachment: fixed;
+    color: var(--ap-text);
+}
+
+html.dark-mode .swagger-ui,
+html.dark-mode .swagger-ui .info .title,
+html.dark-mode .swagger-ui .info p,
+html.dark-mode .swagger-ui .info li,
+html.dark-mode .swagger-ui .opblock-tag,
+html.dark-mode .swagger-ui .opblock .opblock-summary-description,
+html.dark-mode .swagger-ui .opblock .opblock-section-header h4,
+html.dark-mode .swagger-ui .btn,
+html.dark-mode .swagger-ui table,
+html.dark-mode .swagger-ui .tab li,
+html.dark-mode .swagger-ui .response-col_status,
+html.dark-mode .swagger-ui .responses-inner h4,
+html.dark-mode .swagger-ui .responses-inner h5,
+html.dark-mode .swagger-ui section.models h4,
+html.dark-mode .swagger-ui .dialog-ux .modal-ux {
+    font-family: var(--ap-font);
+}
+
+/* ===== Barra superior: marca do projeto no lugar do logotipo e do campo de URL ===== */
+html.dark-mode .swagger-ui .topbar {
+    background: linear-gradient(90deg, #0b1230 0%, #1e1b4b 55%, #312e81 100%);
+    border-bottom: 1px solid var(--ap-border);
+    padding: 14px 0;
+}
+html.dark-mode .swagger-ui .topbar .download-url-wrapper,
+html.dark-mode .swagger-ui .topbar .dark-mode-toggle,
+html.dark-mode .swagger-ui .topbar-wrapper .link svg,
+html.dark-mode .swagger-ui .topbar-wrapper .link img { display: none; }
+html.dark-mode .swagger-ui .topbar-wrapper .link::before {
+    content: "";
+    width: 12px;
+    height: 12px;
+    margin-right: 12px;
+    border-radius: 3px;
+    background: linear-gradient(135deg, var(--ap-indigo) 0%, var(--ap-post) 100%);
+    box-shadow: 0 0 14px rgba(129, 140, 248, .7);
+}
+html.dark-mode .swagger-ui .topbar-wrapper .link::after {
+    content: "AuditPay AI  ·  Risco e antifraude";
+    color: #fff;
+    font-family: var(--ap-font);
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: .3px;
+    white-space: pre;
+}
+
+/* ===== Cabeçalho da documentação ===== */
+html.dark-mode .swagger-ui .info .title { color: #fff; font-weight: 700; letter-spacing: -.3px; }
+html.dark-mode .swagger-ui .info .title small { background: var(--ap-surface-2); border: 1px solid var(--ap-border); }
+html.dark-mode .swagger-ui .info .title small.version-stamp { background: var(--ap-indigo-strong); border-color: var(--ap-indigo-strong); }
+html.dark-mode .swagger-ui .info .title small pre { color: #fff; }
+html.dark-mode .swagger-ui .info a,
+html.dark-mode .swagger-ui a.nostyle,
+html.dark-mode .swagger-ui .info .base-url { color: var(--ap-indigo); }
+html.dark-mode .swagger-ui .markdown p,
+html.dark-mode .swagger-ui .markdown li,
+html.dark-mode .swagger-ui .renderedMarkdown p { color: var(--ap-muted); line-height: 1.6; }
+html.dark-mode .swagger-ui .markdown strong,
+html.dark-mode .swagger-ui .renderedMarkdown strong { color: var(--ap-text); }
+html.dark-mode .swagger-ui .markdown code,
+html.dark-mode .swagger-ui .renderedMarkdown code {
+    background: rgba(129, 140, 248, .12);
+    color: #c7d2fe;
+    border-radius: 4px;
+    padding: 1px 5px;
+}
+
+/* ===== Faixa do Authorize ===== */
+html.dark-mode .swagger-ui .scheme-container {
+    background: rgba(16, 24, 46, .85);
+    border-top: 1px solid var(--ap-border);
+    border-bottom: 1px solid var(--ap-border);
+    box-shadow: none;
+}
+html.dark-mode .swagger-ui .scheme-container .btn.authorize {
+    background: var(--ap-indigo-strong);
+    border-color: var(--ap-indigo-strong);
+    color: #fff;
+    border-radius: 8px;
+    font-weight: 600;
+}
+html.dark-mode .swagger-ui .scheme-container .btn.authorize svg { fill: #fff; }
+html.dark-mode .swagger-ui .authorization__btn svg { fill: var(--ap-indigo); }
+
+/* ===== Grupos e operações ===== */
+html.dark-mode .swagger-ui .opblock-tag { color: var(--ap-text); border-bottom: 1px solid var(--ap-border); }
+html.dark-mode .swagger-ui .opblock-tag small { color: var(--ap-muted); }
+html.dark-mode .swagger-ui .opblock {
+    border-radius: 10px;
+    box-shadow: 0 6px 18px rgba(3, 6, 20, .35);
+    overflow: hidden;
+}
+html.dark-mode .swagger-ui .opblock .opblock-summary-path,
+html.dark-mode .swagger-ui .opblock .opblock-summary-path__deprecated { color: var(--ap-text); }
+html.dark-mode .swagger-ui .opblock .opblock-summary-description { color: var(--ap-muted); }
+html.dark-mode .swagger-ui .opblock .opblock-summary-method { border-radius: 6px; font-family: var(--ap-font); font-weight: 700; }
+
+html.dark-mode .swagger-ui .opblock.opblock-get { background: rgba(96, 165, 250, .06); border-color: rgba(96, 165, 250, .35); }
+html.dark-mode .swagger-ui .opblock.opblock-get .opblock-summary { border-color: rgba(96, 165, 250, .35); }
+html.dark-mode .swagger-ui .opblock.opblock-get .opblock-summary-method { background: var(--ap-get); color: #06102a; }
+html.dark-mode .swagger-ui .opblock.opblock-get .opblock-section-header { background: rgba(96, 165, 250, .1); border-color: rgba(96, 165, 250, .3); }
+html.dark-mode .swagger-ui .opblock.opblock-get .opblock-section-header .tab-header .tab-item .opblock-title span:after { background: var(--ap-get); }
+
+html.dark-mode .swagger-ui .opblock.opblock-post { background: rgba(52, 211, 153, .06); border-color: rgba(52, 211, 153, .35); }
+html.dark-mode .swagger-ui .opblock.opblock-post .opblock-summary { border-color: rgba(52, 211, 153, .35); }
+html.dark-mode .swagger-ui .opblock.opblock-post .opblock-summary-method { background: var(--ap-post); color: #04241a; }
+html.dark-mode .swagger-ui .opblock.opblock-post .opblock-section-header { background: rgba(52, 211, 153, .1); border-color: rgba(52, 211, 153, .3); }
+html.dark-mode .swagger-ui .opblock.opblock-post .opblock-section-header .tab-header .tab-item .opblock-title span:after { background: var(--ap-post); }
+
+html.dark-mode .swagger-ui .opblock.opblock-put { background: rgba(251, 191, 36, .06); border-color: rgba(251, 191, 36, .35); }
+html.dark-mode .swagger-ui .opblock.opblock-put .opblock-summary-method { background: var(--ap-put); color: #2a1a00; }
+html.dark-mode .swagger-ui .opblock.opblock-delete { background: rgba(248, 113, 113, .06); border-color: rgba(248, 113, 113, .35); }
+html.dark-mode .swagger-ui .opblock.opblock-delete .opblock-summary-method { background: var(--ap-delete); color: #2a0606; }
+
+html.dark-mode .swagger-ui .opblock-body,
+html.dark-mode .swagger-ui .opblock .opblock-section-header h4,
+html.dark-mode .swagger-ui .parameter__name,
+html.dark-mode .swagger-ui .parameter__type,
+html.dark-mode .swagger-ui .response-col_status,
+html.dark-mode .swagger-ui table thead tr td,
+html.dark-mode .swagger-ui table thead tr th { color: var(--ap-text); }
+html.dark-mode .swagger-ui .parameter__name.required span { color: var(--ap-delete); }
+html.dark-mode .swagger-ui .parameter__in,
+html.dark-mode .swagger-ui .response-col_links { color: var(--ap-muted); }
+
+/* ===== Botões ===== */
+html.dark-mode .swagger-ui .opblock .opblock-section-header .try-out__btn {
+    border-color: var(--ap-indigo);
+    color: var(--ap-indigo);
+    border-radius: 6px;
+}
+html.dark-mode .swagger-ui .opblock .btn.execute {
+    background: var(--ap-indigo-strong);
+    border-color: var(--ap-indigo-strong);
+    color: #fff;
+    border-radius: 8px;
+    font-weight: 600;
+}
+html.dark-mode .swagger-ui .opblock .btn.execute:hover { background: #4f46e5; }
+
+/* ===== Campos ===== */
+html.dark-mode .swagger-ui input,
+html.dark-mode .swagger-ui select,
+html.dark-mode .swagger-ui textarea {
+    background-color: var(--ap-code-bg);
+    border-color: var(--ap-border);
+    color: var(--ap-text);
+    border-radius: 6px;
+}
+html.dark-mode .swagger-ui input:focus:not(.download-url-input),
+html.dark-mode .swagger-ui textarea:focus,
+html.dark-mode .swagger-ui select:focus { border-color: var(--ap-indigo) !important; }
+
+/* ===== Código e respostas ===== */
+html.dark-mode .swagger-ui .opblock .highlight-code pre.microlight,
+html.dark-mode .swagger-ui .opblock pre.microlight {
+    background: var(--ap-code-bg) !important;
+    border: 1px solid var(--ap-border);
+    border-radius: 8px;
+    color: #dbe2ff;
+}
+html.dark-mode .swagger-ui .opblock .curl-command .btn { background: var(--ap-surface-2) !important; border-color: var(--ap-border) !important; }
+html.dark-mode .swagger-ui .opblock .curl-command .btn.active { background: var(--ap-code-bg) !important; }
+html.dark-mode .swagger-ui .copy-to-clipboard,
+html.dark-mode .swagger-ui .download-contents { background: var(--ap-surface-2); }
+html.dark-mode .swagger-ui .responses-inner h4,
+html.dark-mode .swagger-ui .responses-inner h5 { color: var(--ap-text); }
+html.dark-mode .swagger-ui .request-url pre,
+html.dark-mode .swagger-ui .request-duration pre { color: var(--ap-indigo); }
+
+/* ===== Schemas ===== */
+html.dark-mode .swagger-ui section.models {
+    border: 1px solid var(--ap-border);
+    border-radius: 10px;
+    background: rgba(16, 24, 46, .6);
+}
+html.dark-mode .swagger-ui section.models h4 { color: var(--ap-text); border-color: var(--ap-border); }
+html.dark-mode .swagger-ui section.models .model-container,
+html.dark-mode .swagger-ui .model-box,
+html.dark-mode .swagger-ui .json-schema-2020-12,
+html.dark-mode .swagger-ui .json-schema-2020-12 button { background: var(--ap-surface); border-radius: 8px; }
+html.dark-mode .swagger-ui .json-schema-2020-12__constraint { background: var(--ap-indigo); }
+
+/* ===== Janela do Authorize ===== */
+html.dark-mode .swagger-ui .dialog-ux .backdrop-ux { background: rgba(3, 6, 20, .75); }
+html.dark-mode .swagger-ui .dialog-ux .modal-ux {
+    background-color: var(--ap-surface);
+    border: 1px solid var(--ap-border);
+    border-radius: 12px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+}
+html.dark-mode .swagger-ui .dialog-ux .modal-ux-header,
+html.dark-mode .swagger-ui .dialog-ux .modal-ux .auth-container { border-color: var(--ap-border); }
+html.dark-mode .swagger-ui .dialog-ux .modal-ux .btn.modal-btn { border-color: var(--ap-indigo); color: var(--ap-indigo); border-radius: 6px; }
+html.dark-mode .swagger-ui .dialog-ux .modal-ux .btn.modal-btn.auth.authorize {
+    background: var(--ap-indigo-strong);
+    border-color: var(--ap-indigo-strong);
+    color: #fff;
+}

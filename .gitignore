@@ -31,3 +31,6 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Tokens locais de desenvolvimento (gerados pelos scripts/dev-token.*) ###
+token*.txt
