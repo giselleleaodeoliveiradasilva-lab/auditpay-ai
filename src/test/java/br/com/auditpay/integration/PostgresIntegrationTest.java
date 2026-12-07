@@ -43,6 +43,6 @@ class PostgresIntegrationTest extends TransactionIntegrationTest {
     void runsOnPostgresWithAllMigrations() {
         assertThat(jdbc.queryForObject("SELECT version()", String.class)).startsWith("PostgreSQL 17");
         assertThat(Arrays.stream(flyway.info().applied()).map(MigrationInfo::getVersion).map(Object::toString))
-                .containsExactly("1", "2", "3");
+                .containsExactly("1", "2", "3", "4");
     }
 }
